@@ -33,7 +33,7 @@ jobs:
       patch_sha: ${{ steps.calc.outputs.patch_sha }}
       tag: ${{ steps.calc.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Compare upstream WezTerm HEAD against published releases
         id: calc
@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout patch repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: patch-repo
 
@@ -152,6 +152,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="${{ needs.check.outputs.tag }}"
@@ -164,6 +165,7 @@ jobs:
           fi
 
           gh release create "$TAG" \
+            --target main \
             dist/WezTermGlow-macos-arm64.zip \
             dist/WezTermGlow-macos-arm64.zip.sha256 \
             dist/manifest.json \
