@@ -1,0 +1,486 @@
+diff --git a/wezterm-gui/src/termwindow/render/mod.rs b/wezterm-gui/src/termwindow/render/mod.rs
+index 1cb777d..a94e668 100644
+--- a/wezterm-gui/src/termwindow/render/mod.rs
++++ b/wezterm-gui/src/termwindow/render/mod.rs
+@@ -40,6 +40,7 @@ pub mod draw;
+ pub mod fancy_tab_bar;
+ pub mod paint;
+ pub mod pane;
++pub mod pane_glow;
+ pub mod screen_line;
+ pub mod split;
+ pub mod tab_bar;
+diff --git a/wezterm-gui/src/termwindow/render/paint.rs b/wezterm-gui/src/termwindow/render/paint.rs
+index 3136f28..32da461 100644
+--- a/wezterm-gui/src/termwindow/render/paint.rs
++++ b/wezterm-gui/src/termwindow/render/paint.rs
+@@ -249,15 +249,15 @@ impl crate::TermWindow {
+             .context("filled_rectangle for window background")?;
+         }
+ 
+-        for pos in panes {
++        for pos in &panes {
+             if pos.is_active {
+-                self.update_text_cursor(&pos);
++                self.update_text_cursor(pos);
+                 if focused {
+                     pos.pane.advise_focus();
+                     mux::Mux::get().record_focus_for_current_identity(pos.pane.pane_id());
+                 }
+             }
+-            self.paint_pane(&pos, &mut layers).context("paint_pane")?;
++            self.paint_pane(pos, &mut layers).context("paint_pane")?;
+         }
+ 
+         if let Some(pane) = self.get_active_pane_or_overlay() {
+@@ -268,6 +268,9 @@ impl crate::TermWindow {
+             }
+         }
+ 
++        self.paint_pane_glow(&panes, &mut layers)
++            .context("paint_pane_glow")?;
++
+         if self.show_tab_bar {
+             self.paint_tab_bar(&mut layers).context("paint_tab_bar")?;
+         }
+diff --git a/wezterm-gui/src/termwindow/render/pane_glow.rs b/wezterm-gui/src/termwindow/render/pane_glow.rs
+new file mode 100644
+index 0000000..b41fe0f
+--- /dev/null
++++ b/wezterm-gui/src/termwindow/render/pane_glow.rs
+@@ -0,0 +1,435 @@
++use crate::quad::TripleLayerQuadAllocator;
++use ::window::color::LinearRgba;
++use mux::pane::PaneId;
++use mux::tab::PositionedPane;
++use serde::Deserialize;
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::path::PathBuf;
++use std::time::{Duration, Instant, SystemTime};
++
++const MARKER_POLL_INTERVAL: Duration = Duration::from_millis(200);
++const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
++const PULSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
++
++#[derive(Debug, Clone)]
++struct GlowConfig {
++    enabled: bool,
++    pulse: bool,
++    pulse_period_secs: f32,
++    pulse_min: f32,
++    border_px: f32,
++    glow_px: f32,
++    glow_steps: usize,
++    glow_alpha: f32,
++    show_when_window_unfocused: bool,
++    colors: HashMap<String, (u8, u8, u8)>,
++}
++
++impl Default for GlowConfig {
++    fn default() -> Self {
++        let mut colors = HashMap::new();
++        // Catppuccin Mocha palette matching ~/.config/wezterm/events/tab-title.lua
++        colors.insert("stop".to_string(), (0xa6, 0xe3, 0xa1)); // green: turn finished
++        colors.insert("notify".to_string(), (0xf3, 0x8b, 0xa8)); // rose: needs input / error
++        colors.insert("review".to_string(), (0xf9, 0xe2, 0xaf)); // gold: manual bookmark
++        Self {
++            enabled: true,
++            pulse: true,
++            pulse_period_secs: 2.2,
++            pulse_min: 0.55,
++            border_px: 2.5,
++            glow_px: 14.0,
++            glow_steps: 6,
++            glow_alpha: 0.40,
++            show_when_window_unfocused: true,
++            colors,
++        }
++    }
++}
++
++#[derive(Debug, Deserialize)]
++struct GlowConfigFile {
++    enabled: Option<bool>,
++    pulse: Option<bool>,
++    pulse_period_secs: Option<f32>,
++    pulse_min: Option<f32>,
++    border_px: Option<f32>,
++    glow_px: Option<f32>,
++    glow_steps: Option<usize>,
++    glow_alpha: Option<f32>,
++    show_when_window_unfocused: Option<bool>,
++    colors: Option<HashMap<String, Option<String>>>,
++}
++
++#[derive(Debug, Deserialize)]
++struct MarkerFile {
++    #[serde(rename = "type")]
++    kind: String,
++}
++
++fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
++    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
++    if hex.len() != 6 {
++        return None;
++    }
++    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
++    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
++    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
++    Some((r, g, b))
++}
++
++fn attention_dir() -> PathBuf {
++    if let Ok(dir) = std::env::var("WEZTERM_ATTENTION_DIR") {
++        if !dir.is_empty() {
++            return PathBuf::from(dir);
++        }
++    }
++    dirs_next::home_dir()
++        .unwrap_or_else(|| PathBuf::from("/tmp"))
++        .join(".local")
++        .join("state")
++        .join("wezterm-attention")
++}
++
++fn glow_config_path() -> PathBuf {
++    dirs_next::home_dir()
++        .unwrap_or_else(|| PathBuf::from("/tmp"))
++        .join(".config")
++        .join("wezterm")
++        .join("pane-glow.json")
++}
++
++fn read_marker_type(dir: &PathBuf, pane_id: PaneId) -> Option<String> {
++    let content = std::fs::read_to_string(dir.join(pane_id.to_string())).ok()?;
++    if let Ok(parsed) = serde_json::from_str::<MarkerFile>(&content) {
++        return Some(parsed.kind);
++    }
++    let trimmed = content.trim();
++    if !trimmed.is_empty() {
++        Some(trimmed.to_string())
++    } else {
++        None
++    }
++}
++
++struct GlowCache {
++    started_at: Instant,
++    attention_dir: PathBuf,
++    config_path: PathBuf,
++    config: GlowConfig,
++    config_mtime: Option<SystemTime>,
++    last_config_check: Instant,
++    last_marker_check: Instant,
++    last_pane_ids: Vec<PaneId>,
++    markers: HashMap<PaneId, String>,
++}
++
++impl GlowCache {
++    fn new() -> Self {
++        let now = Instant::now();
++        let past = now - Duration::from_secs(10);
++        let mut cache = Self {
++            started_at: now,
++            attention_dir: attention_dir(),
++            config_path: glow_config_path(),
++            config: GlowConfig::default(),
++            config_mtime: None,
++            last_config_check: past,
++            last_marker_check: past,
++            last_pane_ids: Vec::new(),
++            markers: HashMap::new(),
++        };
++        cache.maybe_reload_config(now);
++        cache
++    }
++
++    fn maybe_reload_config(&mut self, now: Instant) {
++        if now.duration_since(self.last_config_check) < CONFIG_POLL_INTERVAL {
++            return;
++        }
++        self.last_config_check = now;
++
++        let mtime = std::fs::metadata(&self.config_path)
++            .ok()
++            .and_then(|m| m.modified().ok());
++        if mtime == self.config_mtime {
++            return;
++        }
++        self.config_mtime = mtime;
++
++        let mut cfg = GlowConfig::default();
++        if let Ok(raw) = std::fs::read_to_string(&self.config_path) {
++            if let Ok(file) = serde_json::from_str::<GlowConfigFile>(&raw) {
++                if let Some(v) = file.enabled {
++                    cfg.enabled = v;
++                }
++                if let Some(v) = file.pulse {
++                    cfg.pulse = v;
++                }
++                if let Some(v) = file.pulse_period_secs {
++                    if v > 0.2 {
++                        cfg.pulse_period_secs = v;
++                    }
++                }
++                if let Some(v) = file.pulse_min {
++                    cfg.pulse_min = v.clamp(0.05, 1.0);
++                }
++                if let Some(v) = file.border_px {
++                    cfg.border_px = v.clamp(0.5, 20.0);
++                }
++                if let Some(v) = file.glow_px {
++                    cfg.glow_px = v.clamp(0.0, 64.0);
++                }
++                if let Some(v) = file.glow_steps {
++                    cfg.glow_steps = v.min(16);
++                }
++                if let Some(v) = file.glow_alpha {
++                    cfg.glow_alpha = v.clamp(0.0, 1.0);
++                }
++                if let Some(v) = file.show_when_window_unfocused {
++                    cfg.show_when_window_unfocused = v;
++                }
++                if let Some(map) = file.colors {
++                    for (k, v) in map {
++                        match v {
++                            Some(hex) if !hex.trim().is_empty() => {
++                                if let Some(rgb) = parse_hex_rgb(&hex) {
++                                    cfg.colors.insert(k, rgb);
++                                }
++                            }
++                            _ => {
++                                cfg.colors.remove(&k);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        self.config = cfg;
++    }
++
++    fn maybe_poll_markers(&mut self, now: Instant, pane_ids: &[PaneId]) {
++        let panes_changed = self.last_pane_ids.as_slice() != pane_ids;
++        if !panes_changed && now.duration_since(self.last_marker_check) < MARKER_POLL_INTERVAL {
++            return;
++        }
++        self.last_marker_check = now;
++        if panes_changed {
++            self.last_pane_ids.clear();
++            self.last_pane_ids.extend_from_slice(pane_ids);
++        }
++
++        self.markers.clear();
++        for &pid in pane_ids {
++            if let Some(kind) = read_marker_type(&self.attention_dir, pid) {
++                self.markers.insert(pid, kind);
++            }
++        }
++    }
++
++    fn clear_marker(&mut self, pane_id: PaneId) {
++        let _ = std::fs::remove_file(self.attention_dir.join(pane_id.to_string()));
++        self.markers.remove(&pane_id);
++    }
++}
++
++thread_local! {
++    static GLOW_CACHE: RefCell<GlowCache> = RefCell::new(GlowCache::new());
++}
++
++impl crate::TermWindow {
++    fn draw_hollow_rect(
++        &self,
++        layers: &mut TripleLayerQuadAllocator,
++        x: f32,
++        y: f32,
++        w: f32,
++        h: f32,
++        t: f32,
++        color: LinearRgba,
++    ) -> anyhow::Result<()> {
++        if w <= 0.0 || h <= 0.0 || t <= 0.0 {
++            return Ok(());
++        }
++        let t = t.min(w * 0.5).min(h * 0.5);
++        // Top
++        self.filled_rectangle(layers, 2, euclid::rect(x, y, w, t), color)?;
++        // Bottom
++        self.filled_rectangle(layers, 2, euclid::rect(x, y + h - t, w, t), color)?;
++        // Left & Right fit strictly between Top and Bottom so corners never double-blend
++        let inner_h = h - 2.0 * t;
++        if inner_h > 0.0 {
++            self.filled_rectangle(layers, 2, euclid::rect(x, y + t, t, inner_h), color)?;
++            self.filled_rectangle(
++                layers,
++                2,
++                euclid::rect(x + w - t, y + t, t, inner_h),
++                color,
++            )?;
++        }
++        Ok(())
++    }
++
++    pub fn paint_pane_glow(
++        &mut self,
++        panes: &[PositionedPane],
++        layers: &mut TripleLayerQuadAllocator,
++    ) -> anyhow::Result<()> {
++        if panes.is_empty() {
++            return Ok(());
++        }
++
++        let now = Instant::now();
++        let window_focused = self.focused.is_some();
++        let pane_ids: Vec<PaneId> = panes.iter().map(|p| p.pane.pane_id()).collect();
++
++        let (cfg, elapsed_secs, active_glows): (GlowConfig, f32, Vec<(usize, (u8, u8, u8))>) =
++            GLOW_CACHE.with(|cell| {
++                let mut cache = cell.borrow_mut();
++                cache.maybe_reload_config(now);
++                if !cache.config.enabled {
++                    return (cache.config.clone(), 0.0, Vec::new());
++                }
++                cache.maybe_poll_markers(now, &pane_ids);
++
++                let mut result = Vec::new();
++                for (idx, pos) in panes.iter().enumerate() {
++                    let pid = pos.pane.pane_id();
++                    let kind = match cache.markers.get(&pid) {
++                        Some(k) => k.clone(),
++                        None => continue,
++                    };
++
++                    if window_focused && pos.is_active {
++                        // User is actively focused on this split pane: auto-clear
++                        // terminal attention states so the glow disappears immediately.
++                        if kind == "stop" || kind == "notify" {
++                            cache.clear_marker(pid);
++                        }
++                        continue;
++                    }
++
++                    if pos.is_active && !window_focused && !cache.config.show_when_window_unfocused
++                    {
++                        continue;
++                    }
++
++                    if let Some(&rgb) = cache.config.colors.get(&kind) {
++                        result.push((idx, rgb));
++                    }
++                }
++
++                let elapsed = now.duration_since(cache.started_at).as_secs_f32();
++                (cache.config.clone(), elapsed, result)
++            });
++
++        if active_glows.is_empty() {
++            return Ok(());
++        }
++
++        let (padding_left, padding_top) = self.padding_left_top();
++        let border = self.get_os_border();
++        let tab_bar_height = if self.show_tab_bar {
++            self.tab_bar_pixel_height().unwrap_or(0.0)
++        } else {
++            0.0
++        };
++        let (top_bar_height, bottom_bar_height) = if self.config.tab_bar_at_bottom {
++            (0.0, tab_bar_height)
++        } else {
++            (tab_bar_height, 0.0)
++        };
++        let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
++        let cell_width = self.render_metrics.cell_size.width as f32;
++        let cell_height = self.render_metrics.cell_size.height as f32;
++
++        // macOS logical points are 72dpi -> Retina 2x is 144dpi, 1x monitor is 72dpi
++        let dpi_scale = (self.dimensions.dpi as f32 / 72.0).max(1.0);
++        let split_gap = (self.render_metrics.underline_height as f32 * 0.5).max(1.0);
++
++        let pulse = if cfg.pulse {
++            let phase = (elapsed_secs / cfg.pulse_period_secs) * std::f32::consts::TAU;
++            let wave = 0.5 * (1.0 + phase.sin());
++            cfg.pulse_min + (1.0 - cfg.pulse_min) * wave
++        } else {
++            1.0
++        };
++
++        let border_w = cfg.border_px * dpi_scale;
++        let glow_total = cfg.glow_px * dpi_scale;
++
++        for (idx, (r, g, b)) in active_glows {
++            let pos = &panes[idx];
++            let base = LinearRgba::with_srgba(r, g, b, 255);
++
++            // Compute exact split-to-split pane boundaries (matching pane.rs)
++            let x0 = if pos.left == 0 {
++                border.left.get() as f32
++            } else {
++                padding_left + border.left.get() as f32 + (pos.left as f32 - 0.5) * cell_width
++                    + split_gap
++            };
++            let x1 = if pos.left + pos.width >= self.terminal_size.cols as usize {
++                self.dimensions.pixel_width as f32 - border.right.get() as f32
++            } else {
++                padding_left
++                    + border.left.get() as f32
++                    + ((pos.left + pos.width) as f32 + 0.5) * cell_width
++                    - split_gap
++            };
++            let y0 = if pos.top == 0 {
++                top_bar_height + border.top.get() as f32
++            } else {
++                top_pixel_y + (pos.top as f32 - 0.5) * cell_height + split_gap
++            };
++            let y1 = if pos.top + pos.height >= self.terminal_size.rows as usize {
++                self.dimensions.pixel_height as f32 - bottom_bar_height - border.bottom.get() as f32
++            } else {
++                top_pixel_y + ((pos.top + pos.height) as f32 + 0.5) * cell_height - split_gap
++            };
++
++            let w = x1 - x0;
++            let h = y1 - y0;
++            if w <= 2.0 || h <= 2.0 {
++                continue;
++            }
++
++            // 1. Crisp outer neon border
++            self.draw_hollow_rect(layers, x0, y0, w, h, border_w, base.mul_alpha(0.95 * pulse))?;
++
++            // 2. Soft multi-band inward glow halo (quadratic falloff, zero overlap)
++            if cfg.glow_steps > 0 && glow_total > 0.0 {
++                let step_w = glow_total / cfg.glow_steps as f32;
++                for s in 0..cfg.glow_steps {
++                    let inset = border_w + s as f32 * step_w;
++                    let rw = w - 2.0 * inset;
++                    let rh = h - 2.0 * inset;
++                    if rw <= 0.0 || rh <= 0.0 {
++                        break;
++                    }
++                    let u = (s as f32 + 0.5) / cfg.glow_steps as f32;
++                    let falloff = (1.0 - u) * (1.0 - u);
++                    let alpha = cfg.glow_alpha * falloff * pulse;
++                    if alpha > 0.005 {
++                        self.draw_hollow_rect(
++                            layers,
++                            x0 + inset,
++                            y0 + inset,
++                            rw,
++                            rh,
++                            step_w,
++                            base.mul_alpha(alpha),
++                        )?;
++                    }
++                }
++            }
++        }
++
++        if cfg.pulse && window_focused {
++            self.update_next_frame_time(Some(now + PULSE_FRAME_INTERVAL));
++        }
++
++        Ok(())
++    }
++}

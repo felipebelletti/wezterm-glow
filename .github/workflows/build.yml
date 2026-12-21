@@ -1,0 +1,179 @@
+name: Build WezTerm Glow (macOS arm64)
+
+on:
+  schedule:
+    # Weekly on Sunday at 07:00 UTC (04:00 BRT)
+    - cron: '0 7 * * 0'
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if this upstream+patch release already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wezterm-glow-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream WezTerm HEAD
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.calc.outputs.should_build }}
+      upstream_sha: ${{ steps.calc.outputs.upstream_sha }}
+      patch_sha: ${{ steps.calc.outputs.patch_sha }}
+      tag: ${{ steps.calc.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare upstream WezTerm HEAD against published releases
+        id: calc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA=$(git ls-remote https://github.com/wezterm/wezterm.git refs/heads/main | awk '{print $1}')
+          if [ -z "$UPSTREAM_SHA" ]; then
+            echo "Failed to resolve upstream wezterm/wezterm main HEAD" >&2
+            exit 1
+          fi
+          PATCH_SHA=$(sha256sum patches/pane-glow.patch | awk '{print substr($1,1,8)}')
+          TAG="glow-${UPSTREAM_SHA:0:8}-${PATCH_SHA}"
+
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "Force rebuild requested for $TAG"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping macOS build"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New build needed: $TAG (upstream $UPSTREAM_SHA, patch $PATCH_SHA)"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-macos:
+    name: Build & release macOS arm64
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          path: patch-repo
+
+      - name: Clone official upstream wezterm/wezterm at pinned SHA
+        run: |
+          set -euo pipefail
+          mkdir -p wezterm
+          cd wezterm
+          git init
+          git remote add origin https://github.com/wezterm/wezterm.git
+          git fetch --depth 1 origin "${{ needs.check.outputs.upstream_sha }}"
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+
+      - name: Apply pane-glow patch
+        working-directory: wezterm
+        run: |
+          set -euo pipefail
+          git apply --check ../patch-repo/patches/pane-glow.patch
+          git apply ../patch-repo/patches/pane-glow.patch
+          git status --short
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wezterm
+          shared-key: wezterm-macos-arm64
+
+      - name: Build release binaries
+        working-directory: wezterm
+        run: |
+          set -euo pipefail
+          cargo build --release -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
+
+      - name: Assemble WezTerm.app bundle and archive
+        run: |
+          set -euo pipefail
+          APP="dist/WezTerm.app"
+          rm -rf dist
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          cp wezterm/assets/macos/WezTerm.app/Contents/Info.plist "$APP/Contents/Info.plist"
+          cp wezterm/assets/macos/WezTerm.app/Contents/Resources/terminal.icns "$APP/Contents/Resources/terminal.icns"
+          if [ -d wezterm/assets/shell-completion ]; then
+            cp -R wezterm/assets/shell-completion "$APP/Contents/Resources/shell-completion"
+          fi
+
+          cp wezterm/target/release/wezterm "$APP/Contents/MacOS/wezterm"
+          cp wezterm/target/release/wezterm-gui "$APP/Contents/MacOS/wezterm-gui"
+          cp wezterm/target/release/wezterm-mux-server "$APP/Contents/MacOS/wezterm-mux-server"
+          cp wezterm/target/release/strip-ansi-escapes "$APP/Contents/MacOS/strip-ansi-escapes"
+
+          xattr -cr "$APP"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          VERSION_STR=$("$APP/Contents/MacOS/wezterm" --version)
+          echo "Built: $VERSION_STR"
+
+          ARCHIVE="WezTermGlow-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$ARCHIVE"
+          (cd dist && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
+          cat "dist/${ARCHIVE}.sha256"
+
+          jq -n \
+            --arg tag "${{ needs.check.outputs.tag }}" \
+            --arg upstream_sha "${{ needs.check.outputs.upstream_sha }}" \
+            --arg patch_sha "${{ needs.check.outputs.patch_sha }}" \
+            --arg version "$VERSION_STR" \
+            --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{tag: $tag, upstream_sha: $upstream_sha, patch_sha: $patch_sha, version: $version, built_at: $built_at}' \
+            > dist/manifest.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check.outputs.tag }}"
+          UPSTREAM_SHA="${{ needs.check.outputs.upstream_sha }}"
+          VERSION_STR=$(jq -r '.version' dist/manifest.json)
+
+          # Replace existing release if --force was used
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+
+          gh release create "$TAG" \
+            dist/WezTermGlow-macos-arm64.zip \
+            dist/WezTermGlow-macos-arm64.zip.sha256 \
+            dist/manifest.json \
+            --title "WezTerm Glow ($TAG)" \
+            --notes "Upstream \`wezterm/wezterm\` commit \`${UPSTREAM_SHA}\` (\`${VERSION_STR}\`) with \`patches/pane-glow.patch\` (\`${{ needs.check.outputs.patch_sha }}\`)." \
+            --latest
+
+          # Keep the 5 most recent releases to avoid accumulating old archives
+          gh release list --limit 50 --json tagName -q '.[5:][].tagName' | while read -r old_tag; do
+            [ -n "$old_tag" ] || continue
+            echo "Pruning old release: $old_tag"
+            gh release delete "$old_tag" --yes --cleanup-tag || true
+          done
