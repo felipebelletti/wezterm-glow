@@ -10,6 +10,483 @@ index bcf775d..b61125f 100644
   "promise",
   "rangeset",
   "ratelim",
+diff --git a/mux/src/tab.rs b/mux/src/tab.rs
+index e100bdb..0e6da81 100644
+--- a/mux/src/tab.rs
++++ b/mux/src/tab.rs
+@@ -316,7 +316,7 @@ where
+ 
+ /// Computes the minimum (x, y) size based on the panes in this portion
+ /// of the tree.
+-fn compute_min_size(tree: &mut Tree) -> (usize, usize) {
++fn compute_min_size(tree: &Tree) -> (usize, usize) {
+     match tree {
+         Tree::Node { data: None, .. } | Tree::Empty => (1, 1),
+         Tree::Node {
+@@ -324,8 +324,8 @@ fn compute_min_size(tree: &mut Tree) -> (usize, usize) {
+             right,
+             data: Some(data),
+         } => {
+-            let (left_x, left_y) = compute_min_size(&mut *left);
+-            let (right_x, right_y) = compute_min_size(&mut *right);
++            let (left_x, left_y) = compute_min_size(left);
++            let (right_x, right_y) = compute_min_size(right);
+             match data.direction {
+                 SplitDirection::Vertical => (left_x.max(right_x), left_y + right_y + 1),
+                 SplitDirection::Horizontal => (left_x + right_x + 1, left_y.max(right_y)),
+@@ -336,69 +336,86 @@ fn compute_min_size(tree: &mut Tree) -> (usize, usize) {
+ }
+ 
+ fn adjust_x_size(tree: &mut Tree, mut x_adjust: isize, cell_dimensions: &TerminalSize) {
+-    let (min_x, _) = compute_min_size(tree);
+-    while x_adjust != 0 {
+-        match tree {
+-            Tree::Empty | Tree::Leaf(_) => return,
+-            Tree::Node { data: None, .. } => return,
+-            Tree::Node {
+-                left,
+-                right,
+-                data: Some(data),
+-            } => {
+-                data.first.dpi = cell_dimensions.dpi;
+-                data.second.dpi = cell_dimensions.dpi;
+-                match data.direction {
+-                    SplitDirection::Vertical => {
+-                        let new_cols = (data.first.cols as isize)
+-                            .saturating_add(x_adjust)
+-                            .max(min_x as isize);
+-                        x_adjust = new_cols.saturating_sub(data.first.cols as isize);
+-
+-                        if x_adjust != 0 {
+-                            adjust_x_size(&mut *left, x_adjust, cell_dimensions);
+-                            data.first.cols = new_cols.try_into().unwrap();
+-                            data.first.pixel_width =
+-                                data.first.cols.saturating_mul(cell_dimensions.pixel_width);
+-
+-                            adjust_x_size(&mut *right, x_adjust, cell_dimensions);
+-                            data.second.cols = data.first.cols;
+-                            data.second.pixel_width = data.first.pixel_width;
+-                        }
+-                        return;
+-                    }
+-                    SplitDirection::Horizontal if x_adjust > 0 => {
+-                        adjust_x_size(&mut *left, 1, cell_dimensions);
+-                        data.first.cols += 1;
+-                        data.first.pixel_width =
+-                            data.first.cols.saturating_mul(cell_dimensions.pixel_width);
+-                        x_adjust -= 1;
+-
+-                        if x_adjust > 0 {
+-                            adjust_x_size(&mut *right, 1, cell_dimensions);
+-                            data.second.cols += 1;
+-                            data.second.pixel_width =
+-                                data.second.cols.saturating_mul(cell_dimensions.pixel_width);
+-                            x_adjust -= 1;
+-                        }
+-                    }
+-                    SplitDirection::Horizontal => {
+-                        // x_adjust is negative
+-                        if data.first.cols > 1 {
+-                            adjust_x_size(&mut *left, -1, cell_dimensions);
+-                            data.first.cols -= 1;
+-                            data.first.pixel_width =
+-                                data.first.cols.saturating_mul(cell_dimensions.pixel_width);
+-                            x_adjust += 1;
+-                        }
+-                        if x_adjust < 0 && data.second.cols > 1 {
+-                            adjust_x_size(&mut *right, -1, cell_dimensions);
+-                            data.second.cols -= 1;
+-                            data.second.pixel_width =
+-                                data.second.cols.saturating_mul(cell_dimensions.pixel_width);
+-                            x_adjust += 1;
+-                        }
+-                    }
++    if x_adjust == 0 {
++        return;
++    }
++    let (left, right, data) = match tree {
++        Tree::Node {
++            left,
++            right,
++            data: Some(data),
++        } => (left, right, data),
++        _ => return,
++    };
++
++    data.first.dpi = cell_dimensions.dpi;
++    data.second.dpi = cell_dimensions.dpi;
++
++    let (left_min_x, _) = compute_min_size(left);
++    let (right_min_x, _) = compute_min_size(right);
++
++    match data.direction {
++        SplitDirection::Vertical => {
++            let min_x = left_min_x.max(right_min_x);
++            let new_cols = (data.first.cols as isize)
++                .saturating_add(x_adjust)
++                .max(min_x as isize);
++            let left_adjust = new_cols.saturating_sub(data.first.cols as isize);
++            let right_adjust = new_cols.saturating_sub(data.second.cols as isize);
++
++            if left_adjust != 0 {
++                adjust_x_size(&mut *left, left_adjust, cell_dimensions);
++                data.first.cols = new_cols.try_into().unwrap();
++                data.first.pixel_width =
++                    data.first.cols.saturating_mul(cell_dimensions.pixel_width);
++            }
++            if right_adjust != 0 {
++                adjust_x_size(&mut *right, right_adjust, cell_dimensions);
++                data.second.cols = new_cols.try_into().unwrap();
++                data.second.pixel_width =
++                    data.second.cols.saturating_mul(cell_dimensions.pixel_width);
++            }
++        }
++        SplitDirection::Horizontal if x_adjust > 0 => {
++            while x_adjust > 0 {
++                adjust_x_size(&mut *left, 1, cell_dimensions);
++                data.first.cols += 1;
++                data.first.pixel_width =
++                    data.first.cols.saturating_mul(cell_dimensions.pixel_width);
++                x_adjust -= 1;
++
++                if x_adjust > 0 {
++                    adjust_x_size(&mut *right, 1, cell_dimensions);
++                    data.second.cols += 1;
++                    data.second.pixel_width =
++                        data.second.cols.saturating_mul(cell_dimensions.pixel_width);
++                    x_adjust -= 1;
++                }
++            }
++        }
++        SplitDirection::Horizontal => {
++            // x_adjust is negative: respect each child subtree's minimum width
++            // and stop immediately if neither side can shrink further.
++            while x_adjust < 0 {
++                let mut changed = false;
++                if data.first.cols > left_min_x {
++                    adjust_x_size(&mut *left, -1, cell_dimensions);
++                    data.first.cols -= 1;
++                    data.first.pixel_width =
++                        data.first.cols.saturating_mul(cell_dimensions.pixel_width);
++                    x_adjust += 1;
++                    changed = true;
++                }
++                if x_adjust < 0 && data.second.cols > right_min_x {
++                    adjust_x_size(&mut *right, -1, cell_dimensions);
++                    data.second.cols -= 1;
++                    data.second.pixel_width =
++                        data.second.cols.saturating_mul(cell_dimensions.pixel_width);
++                    x_adjust += 1;
++                    changed = true;
++                }
++                if !changed {
++                    break;
+                 }
+             }
+         }
+@@ -406,72 +423,90 @@ fn adjust_x_size(tree: &mut Tree, mut x_adjust: isize, cell_dimensions: &Termina
+ }
+ 
+ fn adjust_y_size(tree: &mut Tree, mut y_adjust: isize, cell_dimensions: &TerminalSize) {
+-    let (_, min_y) = compute_min_size(tree);
+-    while y_adjust != 0 {
+-        match tree {
+-            Tree::Empty | Tree::Leaf(_) => return,
+-            Tree::Node { data: None, .. } => return,
+-            Tree::Node {
+-                left,
+-                right,
+-                data: Some(data),
+-            } => {
+-                data.first.dpi = cell_dimensions.dpi;
+-                data.second.dpi = cell_dimensions.dpi;
+-                match data.direction {
+-                    SplitDirection::Horizontal => {
+-                        let new_rows = (data.first.rows as isize)
+-                            .saturating_add(y_adjust)
+-                            .max(min_y as isize);
+-                        y_adjust = new_rows.saturating_sub(data.first.rows as isize);
+-
+-                        if y_adjust != 0 {
+-                            adjust_y_size(&mut *left, y_adjust, cell_dimensions);
+-                            data.first.rows = new_rows.try_into().unwrap();
+-                            data.first.pixel_height =
+-                                data.first.rows.saturating_mul(cell_dimensions.pixel_height);
+-
+-                            adjust_y_size(&mut *right, y_adjust, cell_dimensions);
+-                            data.second.rows = data.first.rows;
+-                            data.second.pixel_height = data.first.pixel_height;
+-                        }
+-                        return;
+-                    }
+-                    SplitDirection::Vertical if y_adjust > 0 => {
+-                        adjust_y_size(&mut *left, 1, cell_dimensions);
+-                        data.first.rows += 1;
+-                        data.first.pixel_height =
+-                            data.first.rows.saturating_mul(cell_dimensions.pixel_height);
+-                        y_adjust -= 1;
+-                        if y_adjust > 0 {
+-                            adjust_y_size(&mut *right, 1, cell_dimensions);
+-                            data.second.rows += 1;
+-                            data.second.pixel_height = data
+-                                .second
+-                                .rows
+-                                .saturating_mul(cell_dimensions.pixel_height);
+-                            y_adjust -= 1;
+-                        }
+-                    }
+-                    SplitDirection::Vertical => {
+-                        // y_adjust is negative
+-                        if data.first.rows > 1 {
+-                            adjust_y_size(&mut *left, -1, cell_dimensions);
+-                            data.first.rows -= 1;
+-                            data.first.pixel_height =
+-                                data.first.rows.saturating_mul(cell_dimensions.pixel_height);
+-                            y_adjust += 1;
+-                        }
+-                        if y_adjust < 0 && data.second.rows > 1 {
+-                            adjust_y_size(&mut *right, -1, cell_dimensions);
+-                            data.second.rows -= 1;
+-                            data.second.pixel_height = data
+-                                .second
+-                                .rows
+-                                .saturating_mul(cell_dimensions.pixel_height);
+-                            y_adjust += 1;
+-                        }
+-                    }
++    if y_adjust == 0 {
++        return;
++    }
++    let (left, right, data) = match tree {
++        Tree::Node {
++            left,
++            right,
++            data: Some(data),
++        } => (left, right, data),
++        _ => return,
++    };
++
++    data.first.dpi = cell_dimensions.dpi;
++    data.second.dpi = cell_dimensions.dpi;
++
++    let (_, left_min_y) = compute_min_size(left);
++    let (_, right_min_y) = compute_min_size(right);
++
++    match data.direction {
++        SplitDirection::Horizontal => {
++            let min_y = left_min_y.max(right_min_y);
++            let new_rows = (data.first.rows as isize)
++                .saturating_add(y_adjust)
++                .max(min_y as isize);
++            let left_adjust = new_rows.saturating_sub(data.first.rows as isize);
++            let right_adjust = new_rows.saturating_sub(data.second.rows as isize);
++
++            if left_adjust != 0 {
++                adjust_y_size(&mut *left, left_adjust, cell_dimensions);
++                data.first.rows = new_rows.try_into().unwrap();
++                data.first.pixel_height =
++                    data.first.rows.saturating_mul(cell_dimensions.pixel_height);
++            }
++            if right_adjust != 0 {
++                adjust_y_size(&mut *right, right_adjust, cell_dimensions);
++                data.second.rows = new_rows.try_into().unwrap();
++                data.second.pixel_height =
++                    data.second.rows.saturating_mul(cell_dimensions.pixel_height);
++            }
++        }
++        SplitDirection::Vertical if y_adjust > 0 => {
++            while y_adjust > 0 {
++                adjust_y_size(&mut *left, 1, cell_dimensions);
++                data.first.rows += 1;
++                data.first.pixel_height =
++                    data.first.rows.saturating_mul(cell_dimensions.pixel_height);
++                y_adjust -= 1;
++
++                if y_adjust > 0 {
++                    adjust_y_size(&mut *right, 1, cell_dimensions);
++                    data.second.rows += 1;
++                    data.second.pixel_height = data
++                        .second
++                        .rows
++                        .saturating_mul(cell_dimensions.pixel_height);
++                    y_adjust -= 1;
++                }
++            }
++        }
++        SplitDirection::Vertical => {
++            // y_adjust is negative: respect each child subtree's minimum height
++            // and stop immediately if neither side can shrink further.
++            while y_adjust < 0 {
++                let mut changed = false;
++                if data.first.rows > left_min_y {
++                    adjust_y_size(&mut *left, -1, cell_dimensions);
++                    data.first.rows -= 1;
++                    data.first.pixel_height =
++                        data.first.rows.saturating_mul(cell_dimensions.pixel_height);
++                    y_adjust += 1;
++                    changed = true;
++                }
++                if y_adjust < 0 && data.second.rows > right_min_y {
++                    adjust_y_size(&mut *right, -1, cell_dimensions);
++                    data.second.rows -= 1;
++                    data.second.pixel_height = data
++                        .second
++                        .rows
++                        .saturating_mul(cell_dimensions.pixel_height);
++                    y_adjust += 1;
++                    changed = true;
++                }
++                if !changed {
++                    break;
+                 }
+             }
+         }
+@@ -2525,4 +2560,145 @@ mod test {
+     fn tab_is_send_and_sync() {
+         assert!(is_send_and_sync::<Tab>());
+     }
++
++    fn make_sz(cols: usize, rows: usize) -> TerminalSize {
++        TerminalSize {
++            rows,
++            cols,
++            pixel_width: cols * 7,
++            pixel_height: rows * 16,
++            dpi: 72,
++        }
++    }
++
++    fn make_entry(pane_id: PaneId, cols: usize, rows: usize) -> PaneNode {
++        PaneNode::Leaf(PaneEntry {
++            window_id: 0,
++            tab_id: 0,
++            pane_id,
++            title: String::new(),
++            size: make_sz(cols, rows),
++            working_dir: None,
++            is_active_pane: pane_id == 0,
++            is_zoomed_pane: false,
++            workspace: "default".to_string(),
++            cursor_pos: StableCursorPosition::default(),
++            physical_top: 0,
++            top_row: 0,
++            left_col: 0,
++            tty_name: None,
++        })
++    }
++
++    #[test]
++    fn resize_nested_vertical_splits_with_one_row_panes_terminates() {
++        // Reproduces a real nested split tree (61 rows tall) where nested
++        // vertical subtrees already contain 1-row leaves. Shrinking the tab
++        // previously entered an infinite loop in adjust_y_size.
++        let tab_size = make_sz(272, 61);
++        let root = PaneNode::Split {
++            node: SplitDirectionAndSize {
++                direction: SplitDirection::Horizontal,
++                first: make_sz(151, 61),
++                second: make_sz(120, 61),
++            },
++            left: Box::new(PaneNode::Split {
++                node: SplitDirectionAndSize {
++                    direction: SplitDirection::Vertical,
++                    first: make_sz(151, 43),
++                    second: make_sz(151, 17),
++                },
++                left: Box::new(make_entry(0, 151, 43)),
++                right: Box::new(PaneNode::Split {
++                    node: SplitDirectionAndSize {
++                        direction: SplitDirection::Vertical,
++                        first: make_sz(151, 15),
++                        second: make_sz(151, 1),
++                    },
++                    left: Box::new(make_entry(1, 151, 15)),
++                    right: Box::new(make_entry(2, 151, 1)),
++                }),
++            }),
++            right: Box::new(PaneNode::Split {
++                node: SplitDirectionAndSize {
++                    direction: SplitDirection::Vertical,
++                    first: make_sz(120, 34),
++                    second: make_sz(120, 26),
++                },
++                left: Box::new(make_entry(3, 120, 34)),
++                right: Box::new(PaneNode::Split {
++                    node: SplitDirectionAndSize {
++                        direction: SplitDirection::Vertical,
++                        first: make_sz(120, 10),
++                        second: make_sz(120, 15),
++                    },
++                    left: Box::new(make_entry(4, 120, 10)),
++                    right: Box::new(PaneNode::Split {
++                        node: SplitDirectionAndSize {
++                            direction: SplitDirection::Vertical,
++                            first: make_sz(120, 1),
++                            second: make_sz(120, 13),
++                        },
++                        left: Box::new(make_entry(5, 120, 1)),
++                        right: Box::new(make_entry(6, 120, 13)),
++                    }),
++                }),
++            }),
++        };
++
++        let tab = Tab::new(&tab_size);
++        tab.sync_with_pane_tree(tab_size, root, |e| FakePane::new(e.pane_id, e.size));
++
++        for target_rows in [30usize, 12, 7, 1, 61] {
++            tab.resize(make_sz(200, target_rows));
++            let panes = tab.iter_panes();
++            assert_eq!(panes.len(), 7);
++            for p in &panes {
++                assert!(p.height >= 1, "pane {} height dropped to 0", p.index);
++                assert!(p.width >= 1, "pane {} width dropped to 0", p.index);
++            }
++            let expected_rows = target_rows.max(7);
++            assert_eq!(tab.get_size().rows, expected_rows);
++            let max_bottom = panes.iter().map(|p| p.top + p.height).max().unwrap();
++            assert_eq!(max_bottom, expected_rows);
++        }
++    }
++
++    #[test]
++    fn resize_nested_horizontal_splits_with_one_col_panes_terminates() {
++        let tab_size = make_sz(80, 24);
++        let root = PaneNode::Split {
++            node: SplitDirectionAndSize {
++                direction: SplitDirection::Horizontal,
++                first: make_sz(60, 24),
++                second: make_sz(19, 24),
++            },
++            left: Box::new(make_entry(0, 60, 24)),
++            right: Box::new(PaneNode::Split {
++                node: SplitDirectionAndSize {
++                    direction: SplitDirection::Horizontal,
++                    first: make_sz(17, 24),
++                    second: make_sz(1, 24),
++                },
++                left: Box::new(make_entry(1, 17, 24)),
++                right: Box::new(make_entry(2, 1, 24)),
++            }),
++        };
++
++        let tab = Tab::new(&tab_size);
++        tab.sync_with_pane_tree(tab_size, root, |e| FakePane::new(e.pane_id, e.size));
++
++        for target_cols in [40usize, 10, 5, 1, 80] {
++            tab.resize(make_sz(target_cols, 24));
++            let panes = tab.iter_panes();
++            assert_eq!(panes.len(), 3);
++            for p in &panes {
++                assert!(p.width >= 1);
++            }
++            let expected_cols = target_cols.max(5);
++            assert_eq!(tab.get_size().cols, expected_cols);
++            let max_right = panes.iter().map(|p| p.left + p.width).max().unwrap();
++            assert_eq!(max_right, expected_cols);
++        }
++    }
+ }
 diff --git a/wezterm-gui/Cargo.toml b/wezterm-gui/Cargo.toml
 index 1f1c91b..dfce81a 100644
 --- a/wezterm-gui/Cargo.toml
@@ -105,10 +582,10 @@ index 17d6488..6c4079a 100644
              con.terminate_message_loop();
 diff --git a/wezterm-gui/src/session.rs b/wezterm-gui/src/session.rs
 new file mode 100644
-index 0000000..54b2e6c
+index 0000000..3ae2d52
 --- /dev/null
 +++ b/wezterm-gui/src/session.rs
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1082 @@
 +use anyhow::{anyhow, Context};
 +use chrono::Utc;
 +use mux::domain::Domain;
@@ -320,8 +797,12 @@ index 0000000..54b2e6c
 +    best
 +}
 +
-+fn read_agent_sidecar(pane_id: PaneId) -> Option<AgentSidecar> {
-+    let raw = std::fs::read_to_string(agent_sidecar_dir().join(pane_id.to_string())).ok()?;
++fn agent_pid_sidecar_dir() -> PathBuf {
++    agent_sidecar_dir().join(format!("pid-{}", std::process::id()))
++}
++
++fn read_sidecar_file(path: &Path) -> Option<AgentSidecar> {
++    let raw = std::fs::read_to_string(path).ok()?;
 +    let sidecar: AgentSidecar = serde_json::from_str(&raw).ok()?;
 +    if sidecar.agent.trim().is_empty() || sidecar.session_id.trim().is_empty() {
 +        return None;
@@ -329,8 +810,16 @@ index 0000000..54b2e6c
 +    Some(sidecar)
 +}
 +
++fn read_pid_agent_sidecar(pane_id: PaneId) -> Option<AgentSidecar> {
++    read_sidecar_file(&agent_pid_sidecar_dir().join(pane_id.to_string()))
++}
++
++fn read_legacy_agent_sidecar(pane_id: PaneId) -> Option<AgentSidecar> {
++    read_sidecar_file(&agent_sidecar_dir().join(pane_id.to_string()))
++}
++
 +fn write_agent_sidecar(pane_id: PaneId, agent: &str, session_id: &str) {
-+    let dir = agent_sidecar_dir();
++    let dir = agent_pid_sidecar_dir();
 +    if std::fs::create_dir_all(&dir).is_err() {
 +        return;
 +    }
@@ -486,7 +975,8 @@ index 0000000..54b2e6c
 +
 +    let prog = prog_basename(fg);
 +    let argv = &fg.argv;
-+    let sidecar = read_agent_sidecar(pane_id);
++    let pid_sidecar = read_pid_agent_sidecar(pane_id);
++    let legacy_sidecar = || read_legacy_agent_sidecar(pane_id);
 +
 +    match prog.as_str() {
 +        "agy" => {
@@ -496,11 +986,16 @@ index 0000000..54b2e6c
 +                &["--conversation", "--resume", "-r"],
 +                &["--continue", "-c"],
 +            ));
-+            let sid = sidecar
++            let sid = pid_sidecar
 +                .as_ref()
 +                .filter(|s| s.agent == "agy" && is_valid_session_id(&s.session_id))
 +                .map(|s| s.session_id.clone())
-+                .or_else(|| extract_flag_value(argv, &["--conversation", "--resume", "-r"]));
++                .or_else(|| extract_flag_value(argv, &["--conversation", "--resume", "-r"]))
++                .or_else(|| {
++                    legacy_sidecar()
++                        .filter(|s| s.agent == "agy" && is_valid_session_id(&s.session_id))
++                        .map(|s| s.session_id)
++                });
 +            if let Some(id) = &sid {
 +                cmd.push("--resume".to_string());
 +                cmd.push(id.clone());
@@ -514,11 +1009,16 @@ index 0000000..54b2e6c
 +                &["--resume", "-r"],
 +                &["--continue", "-c"],
 +            ));
-+            let sid = sidecar
++            let sid = pid_sidecar
 +                .as_ref()
 +                .filter(|s| s.agent == "claude" && is_valid_session_id(&s.session_id))
 +                .map(|s| s.session_id.clone())
-+                .or_else(|| extract_flag_value(argv, &["--resume", "-r"]));
++                .or_else(|| extract_flag_value(argv, &["--resume", "-r"]))
++                .or_else(|| {
++                    legacy_sidecar()
++                        .filter(|s| s.agent == "claude" && is_valid_session_id(&s.session_id))
++                        .map(|s| s.session_id)
++                });
 +            if let Some(id) = &sid {
 +                cmd.push("--resume".to_string());
 +                cmd.push(id.clone());
@@ -552,11 +1052,16 @@ index 0000000..54b2e6c
 +                preserved.push(arg.clone());
 +                i += 1;
 +            }
-+            let sid = sidecar
++            let sid = pid_sidecar
 +                .as_ref()
 +                .filter(|s| s.agent == "codex" && is_valid_session_id(&s.session_id))
 +                .map(|s| s.session_id.clone())
-+                .or(existing_id);
++                .or(existing_id)
++                .or_else(|| {
++                    legacy_sidecar()
++                        .filter(|s| s.agent == "codex" && is_valid_session_id(&s.session_id))
++                        .map(|s| s.session_id)
++                });
 +            let mut cmd = vec!["codex".to_string(), "resume".to_string()];
 +            if let Some(id) = &sid {
 +                cmd.push(id.clone());
@@ -573,12 +1078,17 @@ index 0000000..54b2e6c
 +                &["--session", "-s"],
 +                &["--continue", "-c"],
 +            ));
-+            let sid = sidecar
++            let sid = pid_sidecar
 +                .as_ref()
 +                .filter(|s| s.agent == "opencode" && is_valid_session_id(&s.session_id))
 +                .map(|s| s.session_id.clone())
 +                .or_else(|| extract_flag_value(argv, &["--session", "-s"]))
-+                .or_else(|| lookup_opencode_session_id(cwd, title));
++                .or_else(|| lookup_opencode_session_id(cwd, title))
++                .or_else(|| {
++                    legacy_sidecar()
++                        .filter(|s| s.agent == "opencode" && is_valid_session_id(&s.session_id))
++                        .map(|s| s.session_id)
++                });
 +            if let Some(id) = &sid {
 +                cmd.push("--session".to_string());
 +                cmd.push(id.clone());
@@ -984,7 +1494,12 @@ index 0000000..54b2e6c
 +        spawned.insert(idx, pane);
 +    }
 +
-+    let tab_size = sanitize_size(saved_tab.size);
++    let mut next_idx = 0usize;
++    let pane_node = build_pane_node(&saved_tab.tree, window_id, 0, workspace, &mut next_idx);
++    let tab_size = pane_node
++        .root_size()
++        .map(sanitize_size)
++        .unwrap_or_else(|| sanitize_size(saved_tab.size));
 +    let tab = Arc::new(Tab::new(&tab_size));
 +    if !saved_tab.title.is_empty() {
 +        tab.set_title(&saved_tab.title);
