@@ -786,10 +786,10 @@ index 17d6488..6c4079a 100644
              con.terminate_message_loop();
 diff --git a/wezterm-gui/src/session.rs b/wezterm-gui/src/session.rs
 new file mode 100644
-index 0000000..e289ed7
+index 0000000..985d3db
 --- /dev/null
 +++ b/wezterm-gui/src/session.rs
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1631 @@
 +use anyhow::{anyhow, Context};
 +use chrono::Utc;
 +use mux::domain::Domain;
@@ -2382,6 +2382,44 @@ index 0000000..e289ed7
 +        assert_eq!(model.as_deref(), Some("claude-fable-5-2"));
 +        assert_eq!(effort.as_deref(), Some("max"));
 +    }
++
++    #[test]
++    fn saved_tab_title_roundtrip_and_restore() {
++        let size = sanitize_size(TerminalSize::default());
++        let saved = SavedTab {
++            title: "API Server 🚀".to_string(),
++            size,
++            tree: SavedNode::Empty,
++            group: None,
++        };
++        let json = serde_json::to_string(&saved).expect("serialize SavedTab");
++        let parsed: SavedTab = serde_json::from_str(&json).expect("deserialize SavedTab");
++        assert_eq!(parsed.title, "API Server 🚀");
++
++        // Verify mux::tab::Tab restore + reset semantics match restore_single_tab.
++        let tab = Tab::new(&size);
++        assert_eq!(tab.get_title(), "");
++        if !parsed.title.is_empty() {
++            tab.set_title(&parsed.title);
++        }
++        assert_eq!(tab.get_title(), "API Server 🚀");
++
++        // Resetting with empty string clears the custom title back to automatic naming.
++        tab.set_title("");
++        assert_eq!(tab.get_title(), "");
++
++        // Empty title in SavedTab round-trips as empty.
++        let saved_empty = SavedTab {
++            title: String::new(),
++            size,
++            tree: SavedNode::Empty,
++            group: None,
++        };
++        let json_empty = serde_json::to_string(&saved_empty).expect("serialize empty SavedTab");
++        let parsed_empty: SavedTab =
++            serde_json::from_str(&json_empty).expect("deserialize empty SavedTab");
++        assert_eq!(parsed_empty.title, "");
++    }
 +}
 diff --git a/wezterm-gui/src/spawn.rs b/wezterm-gui/src/spawn.rs
 index 28b9db9..122e5f5 100644
@@ -3642,10 +3680,10 @@ index 0bf46f4..89b73b5 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..4fed989
+index 0000000..378679b
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,4409 @@
+@@ -0,0 +1,4566 @@
 +#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
@@ -4080,6 +4118,46 @@ index 0000000..4fed989
 +    drop(store);
 +    normalize_window_groups(window_id, pinned);
 +    Some(gid)
++}
++
++pub const MAX_TAB_TITLE_LEN: usize = 60;
++
++/// Normalizes a user-supplied tab title: converts line/tab breaks into spaces,
++/// strips other control characters, trims whitespace, and truncates safely at
++/// `MAX_TAB_TITLE_LEN` Unicode scalar values.
++/// Returns an empty string when input is empty or whitespace-only (resetting the
++/// tab back to its automatic directory/process name).
++pub fn sanitize_tab_title(raw: &str) -> String {
++    let cleaned: String = raw
++        .chars()
++        .map(|c| {
++            if matches!(c, '\n' | '\r' | '\t') {
++                ' '
++            } else {
++                c
++            }
++        })
++        .filter(|c| !c.is_control())
++        .collect();
++    cleaned
++        .trim()
++        .chars()
++        .take(MAX_TAB_TITLE_LEN)
++        .collect::<String>()
++        .trim_end()
++        .to_string()
++}
++
++/// Sets a tab's custom title (or resets it to automatic naming when empty).
++/// Returns `true` if the target tab still exists in the Mux.
++pub fn rename_tab(tab_id: TabId, raw_title: &str) -> bool {
++    let mux = Mux::get();
++    let Some(tab) = mux.get_tab(tab_id) else {
++        return false;
++    };
++    let sanitized = sanitize_tab_title(raw_title);
++    tab.set_title(&sanitized);
++    true
 +}
 +
 +pub fn rename_group(group_id: u64, new_name: String) {
@@ -5985,7 +6063,7 @@ index 0000000..4fed989
 +    #[cfg(not(target_os = "macos"))]
 +    pub fn show_tab_group_menu_for_tab(&mut self, tab_idx: usize) {
 +        let mux = Mux::get();
-+        let (tab_ids, active_tab) = {
++        let (tab_ids, active_tab, target_title) = {
 +            let Some(win) = mux.get_window(self.mux_window_id) else {
 +                return;
 +            };
@@ -5993,7 +6071,11 @@ index 0000000..4fed989
 +            let Some(active) = win.get_active_tab().cloned() else {
 +                return;
 +            };
-+            (tab_ids, active)
++            let target_title = win
++                .get_tab_at_idx(tab_idx)
++                .map(|t| t.get_title())
++                .unwrap_or_default();
++            (tab_ids, active, target_title)
 +        };
 +        let Some(&target_tab_id) = tab_ids.get(tab_idx) else {
 +            return;
@@ -6004,6 +6086,12 @@ index 0000000..4fed989
 +        let existing_groups = groups_in_window(self.mux_window_id);
 +        let current_group = group_for_tab(target_tab_id);
 +        let mut entries: Vec<(MenuAction, String, Option<(u8, u8, u8)>)> = Vec::new();
++
++        entries.push((
++            MenuAction::RenameTab(target_tab_id, target_title),
++            "Rename tab...".to_string(),
++            None,
++        ));
 +
 +        if let Some(ref g) = current_group {
 +            let toggle_label = if g.collapsed {
@@ -6166,6 +6254,26 @@ index 0000000..4fed989
 +                return Ok(());
 +            };
 +            match action {
++                MenuAction::RenameTab(tid, current) => {
++                    if let Some(title) = run_text_prompt(
++                        &mut term,
++                        "Rename Tab",
++                        "Type a tab name and press Enter (leave empty to reset, Esc to cancel)",
++                        "Tab name",
++                        &current,
++                        MAX_TAB_TITLE_LEN,
++                        true,
++                    )? {
++                        dispatch_apply(window, move |tw| {
++                            if rename_tab(tid, &title) {
++                                tw.update_title();
++                                if let Some(w) = tw.window.as_ref() {
++                                    w.invalidate();
++                                }
++                            }
++                        });
++                    }
++                }
 +                MenuAction::CreateGroup(tid) => {
 +                    if let Some(name) = run_name_prompt(&mut term, "New Tab Group", "")? {
 +                        let color = run_color_picker(&mut term, "Pick Group Color", false)?;
@@ -6384,6 +6492,10 @@ index 0000000..4fed989
 +#[derive(Clone, Debug)]
 +enum MenuAction {
 +    NewTabToRight(TabId),
++    #[cfg(target_os = "macos")]
++    RenameTab(TabId),
++    #[cfg(not(target_os = "macos"))]
++    RenameTab(TabId, String),
 +    NewTabInGroup(u64),
 +    CreateGroup(TabId),
 +    AddTabToGroup(TabId, u64),
@@ -6592,6 +6704,16 @@ index 0000000..4fed989
 +        enabled: true,
 +    });
 +
++    let rename_tab_id = actions.len();
++    actions.push(MenuAction::RenameTab(target_tab_id));
++    entries.push(ContextMenuEntry::Item {
++        id: rename_tab_id,
++        title: "Rename Tab...".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++
 +    entries.push(ContextMenuEntry::Separator);
 +
 +    if let Some(ref g) = current_group {
@@ -6688,11 +6810,29 @@ index 0000000..4fed989
 +    term_size: TerminalSize,
 +    action: MenuAction,
 +) {
-+    use ::window::os::macos::menu::{confirm_dialog, prompt_group_dialog};
++    use ::window::os::macos::menu::{confirm_dialog, prompt_group_dialog, prompt_text_dialog};
 +
 +    match action {
 +        MenuAction::NewTabToRight(tid) => {
 +            spawn_tab_to_right_async(window, mux_window_id, term_size, tid);
++        }
++        MenuAction::RenameTab(tid) => {
++            let current = match Mux::get().get_tab(tid) {
++                Some(tab) => tab.get_title(),
++                None => return,
++            };
++            if let Some(new_title) = prompt_text_dialog(
++                "Rename Tab",
++                "Enter a new name for this tab (leave empty to reset):",
++                "Rename",
++                &current,
++                "Tab name",
++                true,
++            ) {
++                if rename_tab(tid, &new_title) {
++                    refresh_window_title_and_paint(window);
++                }
++            }
 +        }
 +        MenuAction::NewTabInGroup(gid) => {
 +            spawn_tab_in_group_async(window, mux_window_id, term_size, gid, None);
@@ -6954,7 +7094,28 @@ index 0000000..4fed989
 +    heading: &str,
 +    initial: &str,
 +) -> anyhow::Result<Option<String>> {
-+    let mut buf = initial.to_string();
++    run_text_prompt(
++        term,
++        heading,
++        "Type a group name and press Enter (Esc to cancel)",
++        "Group name",
++        initial,
++        28,
++        false,
++    )
++}
++
++#[cfg(not(target_os = "macos"))]
++fn run_text_prompt(
++    term: &mut TermWizTerminal,
++    heading: &str,
++    hint: &str,
++    field_label: &str,
++    initial: &str,
++    max_chars: usize,
++    allow_empty: bool,
++) -> anyhow::Result<Option<String>> {
++    let mut buf: String = initial.chars().take(max_chars).collect();
 +    loop {
 +        let changes = vec![
 +            Change::ClearScreen(ColorAttribute::Default),
@@ -6971,8 +7132,8 @@ index 0000000..4fed989
 +            Change::Text(format!("  {heading}\r\n")),
 +            Change::Attribute(AttributeChange::Foreground(ColorAttribute::Default)),
 +            Change::Attribute(AttributeChange::Intensity(Intensity::Normal)),
-+            Change::Text("  Type a group name and press Enter (Esc to cancel)\r\n\r\n".to_string()),
-+            Change::Text(format!("  Group name: {buf}")),
++            Change::Text(format!("  {hint}\r\n\r\n")),
++            Change::Text(format!("  {field_label}: {buf}")),
 +        ];
 +        term.render(&changes)?;
 +        term.flush()?;
@@ -6995,7 +7156,7 @@ index 0000000..4fed989
 +                }
 +                KeyCode::Enter => {
 +                    let trimmed = buf.trim().to_string();
-+                    if trimmed.is_empty() {
++                    if trimmed.is_empty() && !allow_empty {
 +                        return Ok(None);
 +                    }
 +                    return Ok(Some(trimmed));
@@ -7008,7 +7169,7 @@ index 0000000..4fed989
 +                        && !modifiers.contains(Modifiers::ALT)
 +                        && !c.is_control() =>
 +                {
-+                    if buf.chars().count() < 28 {
++                    if buf.chars().count() < max_chars {
 +                        buf.push(c);
 +                    }
 +                }
@@ -7016,7 +7177,7 @@ index 0000000..4fed989
 +            },
 +            Some(InputEvent::Paste(text)) => {
 +                for c in text.chars() {
-+                    if !c.is_control() && buf.chars().count() < 28 {
++                    if !c.is_control() && buf.chars().count() < max_chars {
 +                        buf.push(c);
 +                    }
 +                }
@@ -7030,6 +7191,40 @@ index 0000000..4fed989
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn sanitize_tab_title_trims_resets_and_truncates_utf8() {
++        // Empty / whitespace-only inputs reset to "" (automatic directory name).
++        assert_eq!(sanitize_tab_title(""), "");
++        assert_eq!(sanitize_tab_title("   \t\r\n  "), "");
++
++        // Trims outer spaces while preserving inner spaces and Unicode.
++        assert_eq!(sanitize_tab_title("  API Server  "), "API Server");
++        assert_eq!(sanitize_tab_title("  Deploy 🚀  "), "Deploy 🚀");
++
++        // Normalizes line/tab breaks to spaces and strips control characters.
++        assert_eq!(sanitize_tab_title("line1\nline2\tcol"), "line1 line2 col");
++        assert_eq!(sanitize_tab_title("ok\x1b\x07\x00name"), "okname");
++
++        // Truncates ASCII safely at MAX_TAB_TITLE_LEN and trims trailing space at boundary.
++        let long_ascii = "a".repeat(MAX_TAB_TITLE_LEN + 25);
++        assert_eq!(
++            sanitize_tab_title(&long_ascii).chars().count(),
++            MAX_TAB_TITLE_LEN
++        );
++
++        let boundary_space = format!("{} tail", "x".repeat(MAX_TAB_TITLE_LEN - 1));
++        assert_eq!(
++            sanitize_tab_title(&boundary_space),
++            "x".repeat(MAX_TAB_TITLE_LEN - 1)
++        );
++
++        // Truncates multi-byte UTF-8 without panicking on byte boundaries.
++        let long_emoji = "🚀".repeat(MAX_TAB_TITLE_LEN + 10);
++        let sanitized_emoji = sanitize_tab_title(&long_emoji);
++        assert_eq!(sanitized_emoji.chars().count(), MAX_TAB_TITLE_LEN);
++        assert!(sanitized_emoji.chars().all(|c| c == '🚀'));
++    }
 +
 +    #[test]
 +    fn reorder_block_moves_group_left_and_right_atomically() {
@@ -8273,7 +8468,7 @@ index 8731003..da3e55c 100644
 +    }
 +}
 diff --git a/window/src/os/macos/menu.rs b/window/src/os/macos/menu.rs
-index 338899e..4e20824 100644
+index 338899e..9540a16 100644
 --- a/window/src/os/macos/menu.rs
 +++ b/window/src/os/macos/menu.rs
 @@ -4,7 +4,7 @@ pub use cocoa::appkit::NSEventModifierFlags;
@@ -8296,7 +8491,7 @@ index 338899e..4e20824 100644
          Self { item }
      }
  
-@@ -407,3 +409,314 @@ fn get_wrapper_class() -> &'static Class {
+@@ -407,3 +409,403 @@ fn get_wrapper_class() -> &'static Class {
          cls.register()
      })
  }
@@ -8451,13 +8646,24 @@ index 338899e..4e20824 100644
 +    }
 +}
 +
-+/// Show a native macOS modal dialog for naming (and optionally coloring) a tab group.
++fn normalize_prompt_submission(raw: &str, allow_empty: bool) -> Option<String> {
++    let text = raw.trim().to_string();
++    if text.is_empty() && !allow_empty {
++        return None;
++    }
++    Some(text)
++}
++
++/// Shared implementation for native macOS modal text/group dialogs.
 +/// MUST be called on the macOS main thread with no `TermWindow` RefCell borrows held.
-+pub fn prompt_group_dialog(
++#[allow(clippy::too_many_arguments)]
++fn prompt_dialog_inner(
 +    title: &str,
 +    message: &str,
 +    confirm_label: &str,
-+    initial_name: &str,
++    initial_text: &str,
++    placeholder: &str,
++    allow_empty: bool,
 +    color_choices: Option<(&[(String, (u8, u8, u8))], usize)>,
 +) -> Option<(String, Option<usize>)> {
 +    objc::rc::autoreleasepool(|| unsafe {
@@ -8490,12 +8696,17 @@ index 338899e..4e20824 100644
 +            initWithFrame: NSRect::new(NSPoint::new(0.0, tf_y), NSSize::new(260.0, 24.0))
 +        ];
 +        let tf = StrongPtr::new(tf);
-+        let () = msg_send![*tf, setStringValue: *nsstring(initial_name)];
-+        let () = msg_send![*tf, setPlaceholderString: *nsstring("Group name")];
++        let () = msg_send![*tf, setStringValue: *nsstring(initial_text)];
++        let () = msg_send![*tf, setPlaceholderString: *nsstring(placeholder)];
 +        let () = msg_send![*tf, setEditable: YES];
 +        let () = msg_send![*tf, setSelectable: YES];
 +        let () = msg_send![*tf, setBezeled: YES];
 +        let () = msg_send![*tf, setDrawsBackground: YES];
++        let () = msg_send![*tf, setUsesSingleLineMode: YES];
++        let cell: id = msg_send![*tf, cell];
++        if !cell.is_null() {
++            let () = msg_send![cell, setScrollable: YES];
++        }
 +        let () = msg_send![*container, addSubview: *tf];
 +
 +        let popup_opt = if let Some((choices, default_idx)) = color_choices {
@@ -8531,7 +8742,7 @@ index 338899e..4e20824 100644
 +            let () = msg_send![alert_win, setInitialFirstResponder: *tf];
 +            let _: BOOL = msg_send![alert_win, makeFirstResponder: *tf];
 +        }
-+        if !initial_name.is_empty() {
++        if !initial_text.is_empty() {
 +            let () = msg_send![*tf, selectText: nil];
 +        }
 +
@@ -8545,10 +8756,7 @@ index 338899e..4e20824 100644
 +        if val_ns.is_null() {
 +            return None;
 +        }
-+        let name = nsstring_to_str(val_ns).trim().to_string();
-+        if name.is_empty() {
-+            return None;
-+        }
++        let text = normalize_prompt_submission(nsstring_to_str(val_ns), allow_empty)?;
 +        let color_idx = popup_opt.and_then(|popup| {
 +            let idx: NSInteger = msg_send![*popup, indexOfSelectedItem];
 +            if idx >= 0 {
@@ -8557,8 +8765,52 @@ index 338899e..4e20824 100644
 +                None
 +            }
 +        });
-+        Some((name, color_idx))
++        Some((text, color_idx))
 +    })
++}
++
++/// Show a native macOS modal dialog for naming (and optionally coloring) a tab group.
++/// MUST be called on the macOS main thread with no `TermWindow` RefCell borrows held.
++pub fn prompt_group_dialog(
++    title: &str,
++    message: &str,
++    confirm_label: &str,
++    initial_name: &str,
++    color_choices: Option<(&[(String, (u8, u8, u8))], usize)>,
++) -> Option<(String, Option<usize>)> {
++    prompt_dialog_inner(
++        title,
++        message,
++        confirm_label,
++        initial_name,
++        "Group name",
++        false,
++        color_choices,
++    )
++}
++
++/// Show a native macOS modal text-input dialog.
++/// When `allow_empty` is `true`, submitting an empty or whitespace-only string returns
++/// `Some(String::new())` rather than `None` (cancelling still returns `None`).
++/// MUST be called on the macOS main thread with no `TermWindow` RefCell borrows held.
++pub fn prompt_text_dialog(
++    title: &str,
++    message: &str,
++    confirm_label: &str,
++    initial_text: &str,
++    placeholder: &str,
++    allow_empty: bool,
++) -> Option<String> {
++    prompt_dialog_inner(
++        title,
++        message,
++        confirm_label,
++        initial_text,
++        placeholder,
++        allow_empty,
++        None,
++    )
++    .map(|(text, _)| text)
 +}
 +
 +/// Show a native macOS confirmation dialog. Returns true if the confirm button was clicked.
@@ -8609,6 +8861,38 @@ index 338899e..4e20824 100644
 +                drop(menu);
 +            });
 +        }
++    }
++
++    #[test]
++    fn prompt_submission_empty_and_trim_contract() {
++        // Group dialogs (allow_empty = false) reject empty and whitespace-only strings.
++        assert_eq!(normalize_prompt_submission("", false), None);
++        assert_eq!(normalize_prompt_submission("   \t\n ", false), None);
++        assert_eq!(
++            normalize_prompt_submission("  Agents  ", false),
++            Some("Agents".to_string())
++        );
++
++        // Tab rename dialog (allow_empty = true) accepts empty/whitespace as explicit reset.
++        assert_eq!(normalize_prompt_submission("", true), Some(String::new()));
++        assert_eq!(
++            normalize_prompt_submission("   \t ", true),
++            Some(String::new())
++        );
++        assert_eq!(
++            normalize_prompt_submission("  API Server 🚀  ", true),
++            Some("API Server 🚀".to_string())
++        );
++    }
++
++    #[test]
++    fn nsstring_roundtrip_handles_empty_and_unicode() {
++        objc::rc::autoreleasepool(|| unsafe {
++            for &sample in &["", "   ", "Rename Tab...", "API Server 🚀 — São Paulo"] {
++                let ns = nsstring(sample);
++                assert_eq!(nsstring_to_str(*ns), sample);
++            }
++        });
 +    }
 +}
 diff --git a/window/src/os/macos/window.rs b/window/src/os/macos/window.rs
