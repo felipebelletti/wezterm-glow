@@ -2173,6 +2173,65 @@ index 0000000..b11ac37
 +        assert_eq!(effort.as_deref(), Some("max"));
 +    }
 +}
+diff --git a/wezterm-gui/src/spawn.rs b/wezterm-gui/src/spawn.rs
+index 28b9db9..122e5f5 100644
+--- a/wezterm-gui/src/spawn.rs
++++ b/wezterm-gui/src/spawn.rs
+@@ -46,15 +46,18 @@ pub async fn spawn_command_internal(
+     let mux = Mux::get();
+     let activity = Activity::new();
+ 
+-    let current_pane_id = match src_window_id {
++    let (current_pane_id, active_tab_id_for_group) = match src_window_id {
+         Some(window_id) => {
+             if let Some(tab) = mux.get_active_tab_for_window(window_id) {
+-                tab.get_active_pane().map(|p| p.pane_id())
++                (
++                    tab.get_active_pane().map(|p| p.pane_id()),
++                    Some(tab.tab_id()),
++                )
+             } else {
+-                None
++                (None, None)
+             }
+         }
+-        None => None,
++        None => (None, None),
+     };
+ 
+     let cwd = if let Some(cwd) = spawn.cwd.as_ref() {
+@@ -123,7 +126,7 @@ pub async fn spawn_command_internal(
+             }
+         }
+         _ => {
+-            let (_tab, pane, window_id) = mux
++            let (tab, pane, window_id) = mux
+                 .spawn_tab_or_window(
+                     match spawn_where {
+                         SpawnWhere::NewWindow => None,
+@@ -145,6 +148,22 @@ pub async fn spawn_command_internal(
+             // the new window being created.
+             if Some(window_id) == src_window_id {
+                 pane.set_config(term_config);
++                // If spawning a new tab while the active tab belongs to a group,
++                // automatically place the new tab right after it inside that group.
++                if spawn_where == SpawnWhere::NewTab {
++                    if let Some(active_tid) = active_tab_id_for_group {
++                        if let Some(group) =
++                            crate::termwindow::tab_groups::group_for_tab(active_tid)
++                        {
++                            crate::termwindow::tab_groups::insert_tab_into_group_after(
++                                window_id,
++                                tab.tab_id(),
++                                group.id,
++                                Some(active_tid),
++                            );
++                        }
++                    }
++                }
+             }
+         }
+     };
 diff --git a/wezterm-gui/src/tabbar.rs b/wezterm-gui/src/tabbar.rs
 index 2fc9bf9..dff99ff 100644
 --- a/wezterm-gui/src/tabbar.rs
@@ -3281,15 +3340,18 @@ index 0bf46f4..ad72e4a 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..debc562
+index 0000000..a3f72c1
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,1748 @@
+@@ -0,0 +1,2424 @@
++#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
 +use crate::termwindow::{TermWindow, TermWindowNotif, UIItemType};
 +use ::window::{CursorIcon, MouseEvent, Window, WindowOps};
++use mux::pane::CloseReason;
 +use mux::tab::TabId;
++#[cfg(not(target_os = "macos"))]
 +use mux::termwiztermtab::TermWizTerminal;
 +use mux::window::WindowId;
 +use mux::Mux;
@@ -3297,14 +3359,22 @@ index 0000000..debc562
 +use serde::{Deserialize, Serialize};
 +use std::collections::HashMap;
 +use std::sync::LazyLock;
++#[cfg(not(target_os = "macos"))]
 +use std::time::{Duration, Instant};
++#[cfg(not(target_os = "macos"))]
 +use termwiz::cell::{AttributeChange, Intensity};
++#[cfg(not(target_os = "macos"))]
 +use termwiz::color::{ColorAttribute, SrgbaTuple};
++#[cfg(not(target_os = "macos"))]
 +use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseButtons};
++#[cfg(not(target_os = "macos"))]
 +use termwiz::surface::{Change, Position};
++#[cfg(not(target_os = "macos"))]
 +use termwiz::terminal::Terminal;
++use wezterm_term::TerminalSize;
 +
 +const DRAG_THRESHOLD_PX: isize = 6;
++#[cfg(not(target_os = "macos"))]
 +const MENU_CLICK_DEBOUNCE: Duration = Duration::from_millis(220);
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3706,6 +3776,144 @@ index 0000000..debc562
 +    let mut store = STORE.lock();
 +    store.tab_to_group.retain(|_, gid| *gid != group_id);
 +    store.groups.remove(&group_id);
++}
++
++/// Returns `(member_count, any_tab_needs_close_confirmation)` for `group_id` in `window_id`.
++pub fn group_delete_info(window_id: WindowId, group_id: u64) -> (usize, bool) {
++    let mux = Mux::get();
++    let Some(win) = mux.get_window(window_id) else {
++        return (0, false);
++    };
++    let store = STORE.lock();
++    let mut count = 0usize;
++    let mut needs_confirm = false;
++    for tab in win.iter_tabs() {
++        if store.tab_to_group.get(&tab.tab_id()).copied() == Some(group_id) {
++            count += 1;
++            if !tab.can_close_without_prompting(CloseReason::Tab) {
++                needs_confirm = true;
++            }
++        }
++    }
++    (count, needs_confirm)
++}
++
++/// Deletes a tab group AND closes every tab belonging to it (like Chrome's "Delete group").
++pub fn delete_group_tabs(window_id: WindowId, group_id: u64) -> usize {
++    let mux = Mux::get();
++    let member_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(win) => {
++            let store = STORE.lock();
++            win.iter_tabs()
++                .filter(|t| store.tab_to_group.get(&t.tab_id()).copied() == Some(group_id))
++                .map(|t| t.tab_id())
++                .collect()
++        }
++        None => return 0,
++    };
++    ungroup_all(group_id);
++    for &tid in &member_ids {
++        mux.remove_tab(tid);
++    }
++    member_ids.len()
++}
++
++/// Pure index math: compute destination index when moving `cur_idx` right after `anchor_idx`.
++pub fn compute_insert_after_index(total: usize, cur_idx: usize, anchor_idx: usize) -> usize {
++    if total == 0 {
++        return 0;
++    }
++    if cur_idx < anchor_idx {
++        anchor_idx.min(total - 1)
++    } else {
++        (anchor_idx + 1).min(total - 1)
++    }
++}
++
++/// Adds a newly spawned tab into `group_id` right after `after_tab_id` (if that tab is in the group),
++/// or at the right end of `group_id`, and makes the new tab active.
++pub fn insert_tab_into_group_after(
++    window_id: WindowId,
++    tab_id: TabId,
++    group_id: u64,
++    after_tab_id: Option<TabId>,
++) {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let total = tab_ids.len();
++    let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
++        return;
++    };
++
++    let anchor_idx = {
++        let mut store = STORE.lock();
++        if !store.groups.contains_key(&group_id) {
++            return;
++        }
++        if let Some(g) = store.groups.get_mut(&group_id) {
++            g.collapsed = false;
++        }
++        let after_in_group = after_tab_id.and_then(|aid| {
++            if store.tab_to_group.get(&aid).copied() == Some(group_id) {
++                tab_ids.iter().position(|&id| id == aid)
++            } else {
++                None
++            }
++        });
++        let group_end = tab_ids
++            .iter()
++            .enumerate()
++            .filter_map(|(i, tid)| {
++                (*tid != tab_id && store.tab_to_group.get(tid).copied() == Some(group_id))
++                    .then_some(i)
++            })
++            .max();
++        store.tab_to_group.insert(tab_id, group_id);
++        store.prune_empty_groups();
++        after_in_group.or(group_end)
++    };
++
++    if let Some(anchor) = anchor_idx {
++        let target_idx = compute_insert_after_index(total, cur_idx, anchor);
++        if cur_idx != target_idx {
++            let tab = win.remove_tab_idx(cur_idx);
++            win.insert_tab_at_idx(target_idx, &tab);
++        }
++    }
++    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
++        win.set_active_tab_idx_without_saving(new_idx);
++    }
++}
++
++/// Moves a newly spawned ungrouped tab right after `after_tab_id` (respecting pinned tabs).
++pub fn move_tab_right_after(window_id: WindowId, tab_id: TabId, after_tab_id: TabId) {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let total = tab_ids.len();
++    let pinned = pinned_count_for_tabs(&tab_ids);
++    let (Some(cur_idx), Some(anchor_idx)) = (
++        tab_ids.iter().position(|&id| id == tab_id),
++        tab_ids.iter().position(|&id| id == after_tab_id),
++    ) else {
++        return;
++    };
++    let mut target_idx = compute_insert_after_index(total, cur_idx, anchor_idx);
++    if target_idx < pinned {
++        target_idx = pinned.min(total.saturating_sub(1));
++    }
++    if cur_idx != target_idx {
++        let tab = win.remove_tab_idx(cur_idx);
++        win.insert_tab_at_idx(target_idx, &tab);
++    }
++    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
++        win.set_active_tab_idx_without_saving(new_idx);
++    }
 +}
 +
 +pub fn add_tab_to_group(window_id: WindowId, tab_id: TabId, group_id: u64) {
@@ -4435,6 +4643,35 @@ index 0000000..debc562
 +        self.show_tab_group_menu_for_tab(active_idx);
 +    }
 +
++    #[cfg(target_os = "macos")]
++    pub fn show_tab_group_menu_for_tab(&mut self, tab_idx: usize) {
++        let Some(window) = self.window.clone() else {
++            return;
++        };
++        let mux_window_id = self.mux_window_id;
++        let term_size = self.terminal_size;
++        // Defer to the next main-thread tick so TermWindow's RefCell borrow is released
++        // before AppKit runs NSMenu's modal tracking loop.
++        promise::spawn::spawn_into_main_thread(async move {
++            run_macos_tab_context_menu(window, mux_window_id, term_size, tab_idx);
++        })
++        .detach();
++    }
++
++    #[cfg(target_os = "macos")]
++    pub fn show_tab_group_menu_for_group(&mut self, group_id: u64) {
++        let Some(window) = self.window.clone() else {
++            return;
++        };
++        let mux_window_id = self.mux_window_id;
++        let term_size = self.terminal_size;
++        promise::spawn::spawn_into_main_thread(async move {
++            run_macos_group_context_menu(window, mux_window_id, term_size, group_id);
++        })
++        .detach();
++    }
++
++    #[cfg(not(target_os = "macos"))]
 +    pub fn show_tab_group_menu_for_tab(&mut self, tab_idx: usize) {
 +        let mux = Mux::get();
 +        let (target_tab_id, is_pinned, active_tab) = {
@@ -4499,7 +4736,12 @@ index 0000000..debc562
 +            ));
 +            entries.push((
 +                MenuAction::UngroupAll(g.id),
-+                format!("Ungroup all tabs in \"{}\"", g.name),
++                format!("Ungroup \"{}\"", g.name),
++                None,
++            ));
++            entries.push((
++                MenuAction::DeleteGroup(g.id, g.name.clone()),
++                format!("Delete group \"{}\"", g.name),
 +                None,
 +            ));
 +        } else if !is_pinned {
@@ -4531,6 +4773,7 @@ index 0000000..debc562
 +        self.launch_menu_overlay(active_tab, heading, entries);
 +    }
 +
++    #[cfg(not(target_os = "macos"))]
 +    pub fn show_tab_group_menu_for_group(&mut self, group_id: u64) {
 +        let Some(g) = get_group(group_id) else {
 +            return;
@@ -4578,7 +4821,12 @@ index 0000000..debc562
 +            ),
 +            (
 +                MenuAction::UngroupAll(g.id),
-+                format!("Ungroup all tabs in \"{}\"", g.name),
++                format!("Ungroup \"{}\"", g.name),
++                None,
++            ),
++            (
++                MenuAction::DeleteGroup(g.id, g.name.clone()),
++                format!("Delete group \"{}\"", g.name),
 +                None,
 +            ),
 +        ];
@@ -4586,6 +4834,7 @@ index 0000000..debc562
 +        self.launch_menu_overlay(active_tab, format!("Tab Group: {}", g.name), entries);
 +    }
 +
++    #[cfg(not(target_os = "macos"))]
 +    fn launch_menu_overlay(
 +        &mut self,
 +        active_tab: std::sync::Arc<mux::tab::Tab>,
@@ -4639,6 +4888,15 @@ index 0000000..debc562
 +                        });
 +                    }
 +                }
++                MenuAction::SetColor(gid, color) => {
++                    dispatch_apply(window, move |tw| {
++                        recolor_group(gid, color);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
 +                MenuAction::AddTabToGroup(tid, gid) => {
 +                    dispatch_apply(window, move |tw| {
 +                        add_tab_to_group(mux_window_id, tid, gid);
@@ -4684,39 +4942,41 @@ index 0000000..debc562
 +                        }
 +                    });
 +                }
++                MenuAction::DeleteGroup(gid, _) => {
++                    dispatch_apply(window, move |tw| {
++                        delete_group_tabs(mux_window_id, gid);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
 +                MenuAction::NewTabInGroup(gid) => {
 +                    let window_for_apply = window.clone();
 +                    dispatch_apply(window, move |_tw| {
-+                        promise::spawn::spawn(async move {
-+                            let mux = Mux::get();
-+                            let domain = mux.default_domain();
-+                            let cwd = mux
-+                                .get_active_tab_for_window(mux_window_id)
-+                                .and_then(|t| t.get_active_pane())
-+                                .and_then(|p| {
-+                                    p.get_current_working_dir(mux::pane::CachePolicy::AllowStale)
-+                                })
-+                                .and_then(|u| u.to_file_path().ok())
-+                                .map(|p| p.to_string_lossy().into_owned());
-+                            if let Ok(new_tab) =
-+                                domain.spawn(term_size, None, cwd, mux_window_id).await
-+                            {
-+                                let new_tid = new_tab.tab_id();
-+                                add_tab_to_group(mux_window_id, new_tid, gid);
-+                                if let Some(mut win) = mux.get_window_mut(mux_window_id) {
-+                                    if let Some(idx) = win.get_tab_idx_for_id(new_tid) {
-+                                        win.remember_and_set_active_tab_idx(idx);
-+                                    }
-+                                }
-+                                dispatch_apply(window_for_apply, |tw| {
-+                                    tw.update_title();
-+                                    if let Some(w) = tw.window.as_ref() {
-+                                        w.invalidate();
-+                                    }
-+                                });
-+                            }
-+                        })
-+                        .detach();
++                        spawn_tab_in_group_async(
++                            window_for_apply,
++                            mux_window_id,
++                            term_size,
++                            gid,
++                            None,
++                        );
++                    });
++                }
++                MenuAction::NewTabToRight(tid) => {
++                    let window_for_apply = window.clone();
++                    dispatch_apply(window, move |_tw| {
++                        spawn_tab_to_right_async(window_for_apply, mux_window_id, term_size, tid);
++                    });
++                }
++                MenuAction::CloseTab(tid) => {
++                    dispatch_apply(window, move |tw| {
++                        if let Some(idx) = Mux::get()
++                            .get_window(mux_window_id)
++                            .and_then(|w| w.get_tab_idx_for_id(tid))
++                        {
++                            tw.close_specific_tab(idx, true);
++                        }
 +                    });
 +                }
 +                MenuAction::TabNavigator => {
@@ -4739,20 +4999,483 @@ index 0000000..debc562
 +    window.notify(TermWindowNotif::Apply(Box::new(f)));
 +}
 +
++fn refresh_window_title_and_paint(window: Window) {
++    dispatch_apply(window, |tw| {
++        tw.update_title();
++        if let Some(w) = tw.window.as_ref() {
++            w.invalidate();
++        }
++    });
++}
++
++fn cwd_for_tab(window_id: WindowId, tab_id: Option<TabId>) -> Option<String> {
++    let mux = Mux::get();
++    let tab = tab_id
++        .and_then(|tid| mux.get_tab(tid))
++        .or_else(|| mux.get_active_tab_for_window(window_id))?;
++    tab.get_active_pane()?
++        .get_current_working_dir(mux::pane::CachePolicy::AllowStale)?
++        .to_file_path()
++        .ok()
++        .map(|p| p.to_string_lossy().into_owned())
++}
++
++fn spawn_tab_in_group_async(
++    window: Window,
++    mux_window_id: WindowId,
++    term_size: TerminalSize,
++    group_id: u64,
++    after_tab_id: Option<TabId>,
++) {
++    promise::spawn::spawn(async move {
++        let mux = Mux::get();
++        let domain = mux.default_domain();
++        let cwd = cwd_for_tab(mux_window_id, after_tab_id);
++        if let Ok(new_tab) = domain.spawn(term_size, None, cwd, mux_window_id).await {
++            let new_tid = new_tab.tab_id();
++            insert_tab_into_group_after(mux_window_id, new_tid, group_id, after_tab_id);
++            refresh_window_title_and_paint(window);
++        }
++    })
++    .detach();
++}
++
++fn spawn_tab_to_right_async(
++    window: Window,
++    mux_window_id: WindowId,
++    term_size: TerminalSize,
++    anchor_tab_id: TabId,
++) {
++    if let Some(group) = group_for_tab(anchor_tab_id) {
++        spawn_tab_in_group_async(
++            window,
++            mux_window_id,
++            term_size,
++            group.id,
++            Some(anchor_tab_id),
++        );
++        return;
++    }
++    promise::spawn::spawn(async move {
++        let mux = Mux::get();
++        let domain = mux.default_domain();
++        let cwd = cwd_for_tab(mux_window_id, Some(anchor_tab_id));
++        if let Ok(new_tab) = domain.spawn(term_size, None, cwd, mux_window_id).await {
++            let new_tid = new_tab.tab_id();
++            move_tab_right_after(mux_window_id, new_tid, anchor_tab_id);
++            refresh_window_title_and_paint(window);
++        }
++    })
++    .detach();
++}
++
 +#[derive(Clone, Debug)]
 +enum MenuAction {
++    NewTabToRight(TabId),
++    NewTabInGroup(u64),
 +    CreateGroup(TabId),
 +    AddTabToGroup(TabId, u64),
 +    RenameGroup(u64, String),
++    #[cfg(not(target_os = "macos"))]
 +    PickColor(u64),
++    SetColor(u64, GroupColor),
 +    ToggleCollapse(u64),
 +    MoveGroup(u64, isize),
-+    NewTabInGroup(u64),
 +    RemoveTab(TabId),
 +    UngroupAll(u64),
++    DeleteGroup(u64, String),
++    CloseTab(TabId),
++    #[cfg(not(target_os = "macos"))]
 +    TabNavigator,
 +}
 +
++#[cfg(target_os = "macos")]
++fn build_color_submenu(
++    actions: &mut Vec<MenuAction>,
++    group_id: u64,
++    current: GroupColor,
++) -> ::window::os::macos::menu::ContextMenuEntry {
++    use ::window::os::macos::menu::ContextMenuEntry;
++    let mut items = Vec::with_capacity(GroupColor::ALL.len());
++    for &c in GroupColor::ALL {
++        let id = actions.len();
++        actions.push(MenuAction::SetColor(group_id, c));
++        items.push(ContextMenuEntry::Item {
++            id,
++            title: c.label().to_string(),
++            swatch: Some(c.rgb()),
++            checked: c == current,
++            enabled: true,
++        });
++    }
++    ContextMenuEntry::Submenu {
++        title: "Group Color".to_string(),
++        entries: items,
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn push_group_management_entries(
++    entries: &mut Vec<::window::os::macos::menu::ContextMenuEntry>,
++    actions: &mut Vec<MenuAction>,
++    window_id: WindowId,
++    g: &TabGroup,
++    include_new_tab_in_group: bool,
++    remove_tab_id: Option<TabId>,
++) {
++    use ::window::os::macos::menu::ContextMenuEntry;
++
++    let (can_move_left, can_move_right) = {
++        let mux = Mux::get();
++        match mux.get_window(window_id) {
++            Some(win) => {
++                let ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++                let pinned = pinned_count_for_tabs(&ids);
++                match group_span_in_ids(&ids, g.id) {
++                    Some((s, e)) => (s > pinned, e + 1 < ids.len()),
++                    None => (false, false),
++                }
++            }
++            None => (false, false),
++        }
++    };
++
++    if include_new_tab_in_group {
++        let id = actions.len();
++        actions.push(MenuAction::NewTabInGroup(g.id));
++        entries.push(ContextMenuEntry::Item {
++            id,
++            title: "New Tab in Group".to_string(),
++            swatch: None,
++            checked: false,
++            enabled: true,
++        });
++    }
++
++    let toggle_id = actions.len();
++    actions.push(MenuAction::ToggleCollapse(g.id));
++    entries.push(ContextMenuEntry::Item {
++        id: toggle_id,
++        title: if g.collapsed {
++            "Expand Group".to_string()
++        } else {
++            "Collapse Group".to_string()
++        },
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++
++    let rename_id = actions.len();
++    actions.push(MenuAction::RenameGroup(g.id, g.name.clone()));
++    entries.push(ContextMenuEntry::Item {
++        id: rename_id,
++        title: "Rename Group...".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++
++    entries.push(build_color_submenu(actions, g.id, g.color));
++
++    let left_id = actions.len();
++    actions.push(MenuAction::MoveGroup(g.id, -1));
++    entries.push(ContextMenuEntry::Item {
++        id: left_id,
++        title: "Move Group Left".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: can_move_left,
++    });
++
++    let right_id = actions.len();
++    actions.push(MenuAction::MoveGroup(g.id, 1));
++    entries.push(ContextMenuEntry::Item {
++        id: right_id,
++        title: "Move Group Right".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: can_move_right,
++    });
++
++    entries.push(ContextMenuEntry::Separator);
++
++    if let Some(tid) = remove_tab_id {
++        let rm_id = actions.len();
++        actions.push(MenuAction::RemoveTab(tid));
++        entries.push(ContextMenuEntry::Item {
++            id: rm_id,
++            title: "Remove Tab from Group".to_string(),
++            swatch: None,
++            checked: false,
++            enabled: true,
++        });
++    }
++
++    let ungroup_id = actions.len();
++    actions.push(MenuAction::UngroupAll(g.id));
++    entries.push(ContextMenuEntry::Item {
++        id: ungroup_id,
++        title: "Ungroup".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++
++    let delete_id = actions.len();
++    actions.push(MenuAction::DeleteGroup(g.id, g.name.clone()));
++    entries.push(ContextMenuEntry::Item {
++        id: delete_id,
++        title: "Delete Group".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++}
++
++#[cfg(target_os = "macos")]
++fn run_macos_tab_context_menu(
++    window: Window,
++    mux_window_id: WindowId,
++    term_size: TerminalSize,
++    tab_idx: usize,
++) {
++    use ::window::os::macos::menu::{show_context_menu, ContextMenuEntry};
++
++    let mux = Mux::get();
++    let (target_tab_id, is_pinned) = {
++        let Some(win) = mux.get_window(mux_window_id) else {
++            return;
++        };
++        let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++        let pinned = pinned_count_for_tabs(&tab_ids);
++        let Some(&tid) = tab_ids.get(tab_idx) else {
++            return;
++        };
++        (tid, tab_idx < pinned)
++    };
++
++    let existing_groups = groups_in_window(mux_window_id);
++    let current_group = group_for_tab(target_tab_id);
++
++    let mut actions: Vec<MenuAction> = Vec::new();
++    let mut entries: Vec<ContextMenuEntry> = Vec::new();
++
++    let new_right_id = actions.len();
++    actions.push(MenuAction::NewTabToRight(target_tab_id));
++    entries.push(ContextMenuEntry::Item {
++        id: new_right_id,
++        title: if is_pinned {
++            "New Tab".to_string()
++        } else {
++            "New Tab to the Right".to_string()
++        },
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++
++    entries.push(ContextMenuEntry::Separator);
++
++    if let Some(ref g) = current_group {
++        push_group_management_entries(
++            &mut entries,
++            &mut actions,
++            mux_window_id,
++            g,
++            false,
++            Some(target_tab_id),
++        );
++        entries.push(ContextMenuEntry::Separator);
++    } else if !is_pinned {
++        let create_id = actions.len();
++        actions.push(MenuAction::CreateGroup(target_tab_id));
++        entries.push(ContextMenuEntry::Item {
++            id: create_id,
++            title: "Add Tab to New Group...".to_string(),
++            swatch: None,
++            checked: false,
++            enabled: true,
++        });
++
++        if !existing_groups.is_empty() {
++            let mut sub_items = Vec::with_capacity(existing_groups.len());
++            for g in &existing_groups {
++                let id = actions.len();
++                actions.push(MenuAction::AddTabToGroup(target_tab_id, g.id));
++                sub_items.push(ContextMenuEntry::Item {
++                    id,
++                    title: g.name.clone(),
++                    swatch: Some(g.color.rgb()),
++                    checked: false,
++                    enabled: true,
++                });
++            }
++            entries.push(ContextMenuEntry::Submenu {
++                title: "Add Tab to Group".to_string(),
++                entries: sub_items,
++            });
++        }
++        entries.push(ContextMenuEntry::Separator);
++    }
++
++    let close_id = actions.len();
++    actions.push(MenuAction::CloseTab(target_tab_id));
++    entries.push(ContextMenuEntry::Item {
++        id: close_id,
++        title: "Close Tab".to_string(),
++        swatch: None,
++        checked: false,
++        enabled: true,
++    });
++
++    if let Some(chosen_id) = show_context_menu(&entries) {
++        if let Some(action) = actions.get(chosen_id).cloned() {
++            execute_macos_menu_action(window, mux_window_id, term_size, action);
++        }
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn run_macos_group_context_menu(
++    window: Window,
++    mux_window_id: WindowId,
++    term_size: TerminalSize,
++    group_id: u64,
++) {
++    use ::window::os::macos::menu::{show_context_menu, ContextMenuEntry};
++
++    let Some(g) = get_group(group_id) else {
++        return;
++    };
++
++    let mut actions: Vec<MenuAction> = Vec::new();
++    let mut entries: Vec<ContextMenuEntry> = Vec::new();
++    push_group_management_entries(&mut entries, &mut actions, mux_window_id, &g, true, None);
++
++    if let Some(chosen_id) = show_context_menu(&entries) {
++        if let Some(action) = actions.get(chosen_id).cloned() {
++            execute_macos_menu_action(window, mux_window_id, term_size, action);
++        }
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn execute_macos_menu_action(
++    window: Window,
++    mux_window_id: WindowId,
++    term_size: TerminalSize,
++    action: MenuAction,
++) {
++    use ::window::os::macos::menu::{confirm_dialog, prompt_group_dialog};
++
++    match action {
++        MenuAction::NewTabToRight(tid) => {
++            spawn_tab_to_right_async(window, mux_window_id, term_size, tid);
++        }
++        MenuAction::NewTabInGroup(gid) => {
++            spawn_tab_in_group_async(window, mux_window_id, term_size, gid, None);
++        }
++        MenuAction::CreateGroup(tid) => {
++            let color_choices: Vec<(String, (u8, u8, u8))> = GroupColor::ALL
++                .iter()
++                .map(|&c| (c.label().to_string(), c.rgb()))
++                .collect();
++            let next_default = groups_in_window(mux_window_id).len() % GroupColor::ALL.len();
++            if let Some((name, color_idx)) = prompt_group_dialog(
++                "New Tab Group",
++                "Enter a name and choose a color for this tab group:",
++                "Create Group",
++                "",
++                Some((&color_choices, next_default)),
++            ) {
++                let color = color_idx.map(GroupColor::for_index);
++                create_group_for_tab(mux_window_id, tid, name, color);
++                refresh_window_title_and_paint(window);
++            }
++        }
++        MenuAction::RenameGroup(gid, current) => {
++            if let Some((name, _)) = prompt_group_dialog(
++                "Rename Tab Group",
++                "Enter a new name for this tab group:",
++                "Rename",
++                &current,
++                None,
++            ) {
++                rename_group(gid, name);
++                refresh_window_title_and_paint(window);
++            }
++        }
++        MenuAction::SetColor(gid, color) => {
++            recolor_group(gid, color);
++            refresh_window_title_and_paint(window);
++        }
++        MenuAction::AddTabToGroup(tid, gid) => {
++            add_tab_to_group(mux_window_id, tid, gid);
++            refresh_window_title_and_paint(window);
++        }
++        MenuAction::RemoveTab(tid) => {
++            remove_tab_from_group(mux_window_id, tid);
++            refresh_window_title_and_paint(window);
++        }
++        MenuAction::ToggleCollapse(gid) => {
++            toggle_collapse(mux_window_id, gid);
++            refresh_window_title_and_paint(window);
++        }
++        MenuAction::MoveGroup(gid, dir) => {
++            move_group_step(mux_window_id, gid, dir);
++            refresh_window_title_and_paint(window);
++        }
++        MenuAction::UngroupAll(gid) => {
++            ungroup_all(gid);
++            refresh_window_title_and_paint(window);
++        }
++        MenuAction::DeleteGroup(gid, name) => {
++            let (count, needs_confirm) = group_delete_info(mux_window_id, gid);
++            if count == 0 {
++                ungroup_all(gid);
++                refresh_window_title_and_paint(window);
++                return;
++            }
++            let proceed = if needs_confirm {
++                let plural = if count == 1 { "tab" } else { "tabs" };
++                confirm_dialog(
++                    &format!("Delete group \"{name}\"?"),
++                    &format!("This will close {count} {plural} in this group."),
++                    "Delete Group",
++                )
++            } else {
++                true
++            };
++            if proceed {
++                delete_group_tabs(mux_window_id, gid);
++                refresh_window_title_and_paint(window);
++            }
++        }
++        MenuAction::CloseTab(tid) => {
++            let mux = Mux::get();
++            let needs_confirm = mux
++                .get_tab(tid)
++                .map(|t| !t.can_close_without_prompting(CloseReason::Tab))
++                .unwrap_or(false);
++            let proceed = if needs_confirm {
++                confirm_dialog(
++                    "Close Tab?",
++                    "This tab has a running process. Close it anyway?",
++                    "Close Tab",
++                )
++            } else {
++                true
++            };
++            if proceed {
++                mux.remove_tab(tid);
++                refresh_window_title_and_paint(window);
++            }
++        }
++    }
++}
++
++#[cfg(not(target_os = "macos"))]
 +fn run_selector_overlay<T: Clone>(
 +    term: &mut TermWizTerminal,
 +    heading: &str,
@@ -4891,6 +5614,7 @@ index 0000000..debc562
 +    }
 +}
 +
++#[cfg(not(target_os = "macos"))]
 +fn run_color_picker(
 +    term: &mut TermWizTerminal,
 +    heading: &str,
@@ -4903,6 +5627,7 @@ index 0000000..debc562
 +    run_selector_overlay(term, heading, &entries, debounce_initial_click)
 +}
 +
++#[cfg(not(target_os = "macos"))]
 +fn run_name_prompt(
 +    term: &mut TermWizTerminal,
 +    heading: &str,
@@ -5031,5 +5756,302 @@ index 0000000..debc562
 +        let json = serde_json::to_string(&g).unwrap();
 +        let parsed: SavedTabGroup = serde_json::from_str(&json).unwrap();
 +        assert_eq!(g, parsed);
++    }
++
++    #[test]
++    fn insert_after_index_handles_spawn_at_end_and_earlier_tab() {
++        // New tab spawned at end (idx 4) after anchor at idx 1 -> lands at idx 2
++        assert_eq!(compute_insert_after_index(5, 4, 1), 2);
++        // New tab spawned at end (idx 4) after anchor at idx 3 -> stays at idx 4
++        assert_eq!(compute_insert_after_index(5, 4, 3), 4);
++        // Moving tab from idx 0 to right after anchor at idx 2 -> lands at idx 2
++        assert_eq!(compute_insert_after_index(5, 0, 2), 2);
++    }
++}
+diff --git a/window/src/os/macos/menu.rs b/window/src/os/macos/menu.rs
+index 338899e..e7762c0 100644
+--- a/window/src/os/macos/menu.rs
++++ b/window/src/os/macos/menu.rs
+@@ -4,7 +4,7 @@ pub use cocoa::appkit::NSEventModifierFlags;
+ use cocoa::appkit::{NSApp, NSApplication, NSMenu, NSMenuItem};
+ pub use cocoa::base::SEL;
+ use cocoa::base::{id, nil};
+-use cocoa::foundation::NSInteger;
++use cocoa::foundation::{NSInteger, NSPoint, NSRect, NSSize};
+ use config::keyassignment::KeyAssignment;
+ use objc::declare::ClassDecl;
+ use objc::rc::StrongPtr;
+@@ -407,3 +407,273 @@ fn get_wrapper_class() -> &'static Class {
+         cls.register()
+     })
+ }
++
++/// Entry for a native macOS right-click popup `NSMenu`.
++#[derive(Clone, Debug)]
++pub enum ContextMenuEntry {
++    Separator,
++    Item {
++        id: usize,
++        title: String,
++        swatch: Option<(u8, u8, u8)>,
++        checked: bool,
++        enabled: bool,
++    },
++    Submenu {
++        title: String,
++        entries: Vec<ContextMenuEntry>,
++    },
++}
++
++const CONTEXT_TARGET_CLS_NAME: &str = "WezTermContextMenuTarget";
++const CONTEXT_TARGET_IVAR: &str = "selected_id";
++
++fn get_context_target_class() -> &'static Class {
++    Class::get(CONTEXT_TARGET_CLS_NAME).unwrap_or_else(|| {
++        let mut cls = ClassDecl::new(CONTEXT_TARGET_CLS_NAME, class!(NSObject))
++            .expect("Unable to register WezTermContextMenuTarget");
++
++        extern "C" fn on_select(this: &mut Object, _sel: Sel, sender: id) {
++            unsafe {
++                let tag: NSInteger = msg_send![sender, tag];
++                this.set_ivar::<NSInteger>(CONTEXT_TARGET_IVAR, tag);
++            }
++        }
++
++        cls.add_ivar::<NSInteger>(CONTEXT_TARGET_IVAR);
++        unsafe {
++            cls.add_method(
++                sel!(onSelect:),
++                on_select as extern "C" fn(&mut Object, Sel, id),
++            );
++        }
++        cls.register()
++    })
++}
++
++fn make_color_swatch_image((r, g, b): (u8, u8, u8)) -> StrongPtr {
++    unsafe {
++        let img: id = msg_send![class!(NSImage), alloc];
++        let img: id = msg_send![img, initWithSize: NSSize::new(10.0, 10.0)];
++        let img = StrongPtr::new(img);
++        let () = msg_send![*img, lockFocus];
++        let color: id = msg_send![
++            class!(NSColor),
++            colorWithSRGBRed: (r as f64) / 255.0
++            green: (g as f64) / 255.0
++            blue: (b as f64) / 255.0
++            alpha: 1.0_f64
++        ];
++        let () = msg_send![color, setFill];
++        let path: id = msg_send![
++            class!(NSBezierPath),
++            bezierPathWithOvalInRect: NSRect::new(NSPoint::new(1.0, 1.0), NSSize::new(8.0, 8.0))
++        ];
++        let () = msg_send![path, fill];
++        let () = msg_send![*img, unlockFocus];
++        img
++    }
++}
++
++fn populate_context_menu(menu: &Menu, entries: &[ContextMenuEntry], target: id) {
++    unsafe {
++        let () = msg_send![*menu.menu, setAutoenablesItems: NO];
++    }
++    for entry in entries {
++        match entry {
++            ContextMenuEntry::Separator => {
++                menu.add_item(&MenuItem::new_separator());
++            }
++            ContextMenuEntry::Item {
++                id: item_id,
++                title,
++                swatch,
++                checked,
++                enabled,
++            } => {
++                let mi = MenuItem::new_with(title, Some(sel!(onSelect:)), "");
++                mi.set_tag(*item_id as NSInteger);
++                mi.set_target(target);
++                unsafe {
++                    let () = msg_send![*mi.item, setEnabled: if *enabled { YES } else { NO }];
++                    let state: NSInteger = if *checked { 1 } else { 0 };
++                    let () = msg_send![*mi.item, setState: state];
++                    if let Some(rgb) = swatch {
++                        let img = make_color_swatch_image(*rgb);
++                        let () = msg_send![*mi.item, setImage: *img];
++                    }
++                }
++                menu.add_item(&mi);
++            }
++            ContextMenuEntry::Submenu { title, entries } => {
++                let mi = MenuItem::new_with(title, None, "");
++                let sub = Menu::new_with_title(title);
++                populate_context_menu(&sub, entries, target);
++                mi.set_sub_menu(&sub);
++                unsafe {
++                    let () = msg_send![*mi.item, setEnabled: YES];
++                }
++                menu.add_item(&mi);
++            }
++        }
++    }
++}
++
++/// Show a native macOS popup context menu at the current mouse cursor location.
++/// MUST be called on the macOS main thread with no `TermWindow` RefCell borrows held.
++pub fn show_context_menu(entries: &[ContextMenuEntry]) -> Option<usize> {
++    if entries.is_empty() {
++        return None;
++    }
++    unsafe {
++        let target: id = msg_send![get_context_target_class(), alloc];
++        let target: id = msg_send![target, init];
++        let target = StrongPtr::new(target);
++        (**target).set_ivar::<NSInteger>(CONTEXT_TARGET_IVAR, -1);
++
++        let menu = Menu::new_with_title("");
++        populate_context_menu(&menu, entries, *target);
++
++        let mouse_loc: NSPoint = msg_send![class!(NSEvent), mouseLocation];
++        let _: BOOL = msg_send![
++            *menu.menu,
++            popUpMenuPositioningItem: nil
++            atLocation: mouse_loc
++            inView: nil
++        ];
++
++        let selected = *(**target).get_ivar::<NSInteger>(CONTEXT_TARGET_IVAR);
++        if selected >= 0 {
++            Some(selected as usize)
++        } else {
++            None
++        }
++    }
++}
++
++/// Show a native macOS modal dialog for naming (and optionally coloring) a tab group.
++/// MUST be called on the macOS main thread with no `TermWindow` RefCell borrows held.
++pub fn prompt_group_dialog(
++    title: &str,
++    message: &str,
++    confirm_label: &str,
++    initial_name: &str,
++    color_choices: Option<(&[(String, (u8, u8, u8))], usize)>,
++) -> Option<(String, Option<usize>)> {
++    unsafe {
++        let alert: id = msg_send![class!(NSAlert), alloc];
++        let alert: id = msg_send![alert, init];
++        let alert = StrongPtr::new(alert);
++
++        let () = msg_send![*alert, setMessageText: *nsstring(title)];
++        let () = msg_send![*alert, setInformativeText: *nsstring(message)];
++        let _ok_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring(confirm_label)];
++        let cancel_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring("Cancel")];
++        let () = msg_send![cancel_btn, setKeyEquivalent: *nsstring("\u{1b}")];
++
++        let has_colors = color_choices.is_some();
++        let container_h = if has_colors { 62.0 } else { 28.0 };
++        let tf_y = if has_colors { 34.0 } else { 2.0 };
++
++        let container: id = msg_send![class!(NSView), alloc];
++        let container: id = msg_send![
++            container,
++            initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, container_h))
++        ];
++        let container = StrongPtr::new(container);
++
++        let tf: id = msg_send![class!(NSTextField), alloc];
++        let tf: id = msg_send![
++            tf,
++            initWithFrame: NSRect::new(NSPoint::new(0.0, tf_y), NSSize::new(260.0, 24.0))
++        ];
++        let tf = StrongPtr::new(tf);
++        let () = msg_send![*tf, setStringValue: *nsstring(initial_name)];
++        let () = msg_send![*tf, setPlaceholderString: *nsstring("Group name")];
++        let () = msg_send![*tf, setEditable: YES];
++        let () = msg_send![*tf, setSelectable: YES];
++        let () = msg_send![*tf, setBezeled: YES];
++        let () = msg_send![*tf, setDrawsBackground: YES];
++        let () = msg_send![*container, addSubview: *tf];
++
++        let popup_opt = if let Some((choices, default_idx)) = color_choices {
++            let popup: id = msg_send![class!(NSPopUpButton), alloc];
++            let popup: id = msg_send![
++                popup,
++                initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 26.0))
++                pullsDown: NO
++            ];
++            let popup = StrongPtr::new(popup);
++            for (label, rgb) in choices {
++                let () = msg_send![*popup, addItemWithTitle: *nsstring(label)];
++                let last_item: id = msg_send![*popup, lastItem];
++                if !last_item.is_null() {
++                    let img = make_color_swatch_image(*rgb);
++                    let () = msg_send![last_item, setImage: *img];
++                }
++            }
++            if !choices.is_empty() {
++                let idx = default_idx.min(choices.len() - 1) as NSInteger;
++                let () = msg_send![*popup, selectItemAtIndex: idx];
++            }
++            let () = msg_send![*container, addSubview: *popup];
++            Some(popup)
++        } else {
++            None
++        };
++
++        let () = msg_send![*alert, setAccessoryView: *container];
++        let () = msg_send![*alert, layout];
++        let alert_win: id = msg_send![*alert, window];
++        if !alert_win.is_null() {
++            let () = msg_send![alert_win, setInitialFirstResponder: *tf];
++            let _: BOOL = msg_send![alert_win, makeFirstResponder: *tf];
++        }
++        if !initial_name.is_empty() {
++            let () = msg_send![*tf, selectText: nil];
++        }
++
++        const NS_ALERT_FIRST_BUTTON_RETURN: NSInteger = 1000;
++        let response: NSInteger = msg_send![*alert, runModal];
++        if response != NS_ALERT_FIRST_BUTTON_RETURN {
++            return None;
++        }
++
++        let val_ns: id = msg_send![*tf, stringValue];
++        if val_ns.is_null() {
++            return None;
++        }
++        let name = nsstring_to_str(val_ns).trim().to_string();
++        if name.is_empty() {
++            return None;
++        }
++        let color_idx = popup_opt.and_then(|popup| {
++            let idx: NSInteger = msg_send![*popup, indexOfSelectedItem];
++            if idx >= 0 {
++                Some(idx as usize)
++            } else {
++                None
++            }
++        });
++        Some((name, color_idx))
++    }
++}
++
++/// Show a native macOS confirmation dialog. Returns true if the confirm button was clicked.
++pub fn confirm_dialog(title: &str, message: &str, confirm_label: &str) -> bool {
++    unsafe {
++        let alert: id = msg_send![class!(NSAlert), alloc];
++        let alert: id = msg_send![alert, init];
++        let alert = StrongPtr::new(alert);
++
++        let () = msg_send![*alert, setMessageText: *nsstring(title)];
++        let () = msg_send![*alert, setInformativeText: *nsstring(message)];
++        let _ok_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring(confirm_label)];
++        let cancel_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring("Cancel")];
++        let () = msg_send![cancel_btn, setKeyEquivalent: *nsstring("\u{1b}")];
++
++        const NS_ALERT_FIRST_BUTTON_RETURN: NSInteger = 1000;
++        let response: NSInteger = msg_send![*alert, runModal];
++        response == NS_ALERT_FIRST_BUTTON_RETURN
 +    }
 +}
