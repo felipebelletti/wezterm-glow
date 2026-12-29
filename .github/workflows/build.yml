@@ -25,21 +25,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check:
-    name: Check upstream WezTerm HEAD
-    runs-on: ubuntu-latest
-    outputs:
-      should_build: ${{ steps.calc.outputs.should_build }}
-      upstream_sha: ${{ steps.calc.outputs.upstream_sha }}
-      patch_sha: ${{ steps.calc.outputs.patch_sha }}
-      tag: ${{ steps.calc.outputs.tag }}
+  build-macos:
+    name: Build & release macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "32"
+      CARGO_PROFILE_RELEASE_STRIP: "symbols"
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout patch repo
+        uses: actions/checkout@v5
+        with:
+          path: patch-repo
 
       - name: Compare upstream WezTerm HEAD against published releases
         id: calc
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           UPSTREAM_SHA=$(git ls-remote https://github.com/wezterm/wezterm.git refs/heads/main | awk '{print $1}')
@@ -47,7 +52,7 @@ jobs:
             echo "Failed to resolve upstream wezterm/wezterm main HEAD" >&2
             exit 1
           fi
-          PATCH_SHA=$(cat patches/pane-glow.patch assets/wezterm-glow.icns assets/wezterm-glow.png | sha256sum | awk '{print substr($1,1,8)}')
+          PATCH_SHA=$(cat patch-repo/patches/pane-glow.patch patch-repo/assets/wezterm-glow.icns patch-repo/assets/wezterm-glow.png | shasum -a 256 | awk '{print substr($1,1,8)}')
           TAG="glow-${UPSTREAM_SHA:0:8}-${PATCH_SHA}"
 
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
@@ -65,62 +70,151 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
-  build-macos:
-    name: Build & release macOS arm64
-    needs: check
-    if: needs.check.outputs.should_build == 'true'
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - name: Checkout patch repo
-        uses: actions/checkout@v5
-        with:
-          path: patch-repo
+      - name: Verify preinstalled Rust toolchain
+        if: steps.calc.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+          cargo --version
 
       - name: Clone official upstream wezterm/wezterm at pinned SHA
+        if: steps.calc.outputs.should_build == 'true'
         run: |
           set -euo pipefail
           mkdir -p wezterm
           cd wezterm
           git init
           git remote add origin https://github.com/wezterm/wezterm.git
-          git fetch --depth 1 origin "${{ needs.check.outputs.upstream_sha }}"
+          git fetch --depth 1 --no-tags origin "${{ steps.calc.outputs.upstream_sha }}"
           git checkout --detach FETCH_HEAD
-          git submodule update --init --recursive --depth 1
+          git submodule update --init --depth 1 --jobs 4
 
-      - name: Apply pane-glow patch and golden-glow icon
+      - name: Apply pane-glow patch, golden-glow icon, and deterministic cache inputs
+        if: steps.calc.outputs.should_build == 'true'
         working-directory: wezterm
         run: |
           set -euo pipefail
           git apply --check ../patch-repo/patches/pane-glow.patch
           git apply ../patch-repo/patches/pane-glow.patch
           cp ../patch-repo/assets/wezterm-glow.png assets/icon/terminal.png
+
+          # Fix upstream wezterm-gui/build.rs rerun-if-changed path (missing ../ caused
+          # Cargo to treat wezterm-gui as unconditionally dirty on every invocation).
+          python3 - <<'PY'
+          from pathlib import Path
+
+          build_rs = Path("wezterm-gui/build.rs")
+          src = build_rs.read_text(encoding="utf-8")
+          old = 'println!("cargo:rerun-if-changed=assets/macos/WezTerm.app/Contents/Info.plist");'
+          new = 'println!("cargo:rerun-if-changed=../assets/macos/WezTerm.app/Contents/Info.plist");'
+          if old in src:
+              build_rs.write_text(src.replace(old, new, 1), encoding="utf-8")
+              print("Patched wezterm-gui/build.rs Info.plist rerun-if-changed path")
+          PY
+
+          # Write upstream .tag in exact wezterm-version format so wezterm-version/build.rs
+          # does not watch .git/HEAD across fresh CI clones.
+          git -c core.abbrev=8 show -s --format=%cd-%h --date=format:%Y%m%d-%H%M%S > .tag
+          echo "Upstream tag: $(cat .tag)"
+
+          # Include upstream SHA in .cargo/config.toml so Swatinem/rust-cache splits
+          # workspace-crate caches cleanly on upstream bumps while keeping exact hits on patch edits.
+          printf '\n# upstream-sha: %s\n' "${{ steps.calc.outputs.upstream_sha }}" >> .cargo/config.toml
+
+          # Assign deterministic content-hashed past nanosecond mtimes so Cargo fingerprints
+          # match cached workspace crates across fresh clones while rebuilding any changed file.
+          python3 - <<'PY'
+          import hashlib
+          import os
+
+          count = 0
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "target")]
+              for name in files:
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      continue
+                  with open(path, "rb") as f:
+                      h = hashlib.blake2b(f.read(), digest_size=16).digest()
+                  sec = 1600000000 + (int.from_bytes(h[:8], "little") % 100_000_000)
+                  nsec = int.from_bytes(h[8:], "little") % 1_000_000_000
+                  ts_ns = sec * 1_000_000_000 + nsec
+                  os.utime(path, ns=(ts_ns, ts_ns))
+                  count += 1
+          print(f"Normalized deterministic mtimes on {count} files")
+          PY
+
           git status --short
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
+      - name: Cache Cargo dependencies & workspace crates
+        id: rust-cache
+        if: steps.calc.outputs.should_build == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: wezterm
-          shared-key: wezterm-macos-arm64
+          shared-key: wezterm-macos-arm64-v2
+          cache-workspace-crates: true
+          cache-bin: false
 
       - name: Build release binaries
+        if: steps.calc.outputs.should_build == 'true'
         working-directory: wezterm
         run: |
           set -euo pipefail
-          cargo build --release -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
+          CARGO_ARGS=(--release --locked)
+          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ] && cargo metadata --locked --offline --format-version 1 >/dev/null 2>&1; then
+            CARGO_ARGS+=(--offline)
+          fi
+          echo "Cargo build args: ${CARGO_ARGS[*]}"
+          cargo build "${CARGO_ARGS[@]}" -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
 
       - name: Run unit tests for patched modules
+        if: steps.calc.outputs.should_build == 'true'
         working-directory: wezterm
         run: |
           set -euo pipefail
-          cargo test --release -p mux
-          cargo test --release -p wezterm-gui session::tests
-          cargo test --release -p wezterm-gui tab_groups::tests
+          CARGO_ARGS=(--release --locked)
+          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ] && cargo metadata --locked --offline --format-version 1 >/dev/null 2>&1; then
+            CARGO_ARGS+=(--offline)
+          fi
+          echo "Cargo test args: ${CARGO_ARGS[*]}"
+
+          # Compile mux and wezterm-gui test harnesses together in one invocation so
+          # Cargo unifies features identically to cargo build (avoiding 77-crate rebuild).
+          cargo test "${CARGO_ARGS[@]}" --no-run -p mux -p wezterm-gui --message-format=json > test-artifacts.json
+          MUX_BIN=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .target.name=="mux" and .executable!=null) | .executable' test-artifacts.json | tail -n1)
+          GUI_BIN=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .target.name=="wezterm-gui" and .executable!=null) | .executable' test-artifacts.json | tail -n1)
+          rm -f test-artifacts.json
+
+          test -x "$MUX_BIN"
+          test -x "$GUI_BIN"
+
+          run_suite() {
+            local label="$1"
+            shift
+            echo "=== Running test suite: $label ==="
+            local log_file
+            log_file=$(mktemp)
+            if ! "$@" 2>&1 | tee "$log_file"; then
+              rm -f "$log_file"
+              exit 1
+            fi
+            if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log_file"; then
+              rm -f "$log_file"
+              echo "ERROR: Test suite '$label' did not report >=1 passed tests with 0 failures!" >&2
+              exit 1
+            fi
+            rm -f "$log_file"
+          }
+
+          CARGO_MANIFEST_DIR="$PWD/mux" run_suite "mux" "$MUX_BIN"
+          CARGO_MANIFEST_DIR="$PWD/wezterm-gui" run_suite "wezterm-gui session::tests" "$GUI_BIN" session::tests
+          CARGO_MANIFEST_DIR="$PWD/wezterm-gui" run_suite "wezterm-gui tab_groups::tests" "$GUI_BIN" tab_groups::tests
 
       - name: Assemble WezTerm.app bundle and archive
+        if: steps.calc.outputs.should_build == 'true'
         run: |
           set -euo pipefail
           APP="dist/WezTerm.app"
@@ -151,22 +245,23 @@ jobs:
           cat "dist/${ARCHIVE}.sha256"
 
           jq -n \
-            --arg tag "${{ needs.check.outputs.tag }}" \
-            --arg upstream_sha "${{ needs.check.outputs.upstream_sha }}" \
-            --arg patch_sha "${{ needs.check.outputs.patch_sha }}" \
+            --arg tag "${{ steps.calc.outputs.tag }}" \
+            --arg upstream_sha "${{ steps.calc.outputs.upstream_sha }}" \
+            --arg patch_sha "${{ steps.calc.outputs.patch_sha }}" \
             --arg version "$VERSION_STR" \
             --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{tag: $tag, upstream_sha: $upstream_sha, patch_sha: $patch_sha, version: $version, built_at: $built_at}' \
             > dist/manifest.json
 
       - name: Publish GitHub Release
+        if: steps.calc.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.check.outputs.tag }}"
-          UPSTREAM_SHA="${{ needs.check.outputs.upstream_sha }}"
+          TAG="${{ steps.calc.outputs.tag }}"
+          UPSTREAM_SHA="${{ steps.calc.outputs.upstream_sha }}"
           VERSION_STR=$(jq -r '.version' dist/manifest.json)
 
           # Replace existing release if --force was used
@@ -180,7 +275,7 @@ jobs:
             dist/WezTermGlow-macos-arm64.zip.sha256 \
             dist/manifest.json \
             --title "WezTerm Glow ($TAG)" \
-            --notes "Upstream \`wezterm/wezterm\` commit \`${UPSTREAM_SHA}\` (\`${VERSION_STR}\`) with \`patches/pane-glow.patch\` (\`${{ needs.check.outputs.patch_sha }}\`)." \
+            --notes "Upstream \`wezterm/wezterm\` commit \`${UPSTREAM_SHA}\` (\`${VERSION_STR}\`) with \`patches/pane-glow.patch\` (\`${{ steps.calc.outputs.patch_sha }}\`)." \
             --latest
 
           # Keep the 5 most recent releases to avoid accumulating old archives
