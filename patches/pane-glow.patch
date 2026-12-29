@@ -582,10 +582,10 @@ index 17d6488..6c4079a 100644
              con.terminate_message_loop();
 diff --git a/wezterm-gui/src/session.rs b/wezterm-gui/src/session.rs
 new file mode 100644
-index 0000000..3ae2d52
+index 0000000..f5e9b27
 --- /dev/null
 +++ b/wezterm-gui/src/session.rs
-@@ -0,0 +1,1082 @@
+@@ -0,0 +1,1578 @@
 +use anyhow::{anyhow, Context};
 +use chrono::Utc;
 +use mux::domain::Domain;
@@ -596,7 +596,7 @@ index 0000000..3ae2d52
 +use procinfo::LocalProcessInfo;
 +use serde::{Deserialize, Serialize};
 +use std::collections::HashMap;
-+use std::io::Write;
++use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 +use std::path::{Path, PathBuf};
 +use std::sync::atomic::{AtomicBool, Ordering};
 +use std::sync::Arc;
@@ -669,6 +669,15 @@ index 0000000..3ae2d52
 +struct AgentSidecar {
 +    agent: String,
 +    session_id: String,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct ModelSidecar {
++    #[serde(default)]
++    agent: String,
++    model: String,
++    #[serde(default)]
++    effort: Option<String>,
 +}
 +
 +fn state_dir() -> PathBuf {
@@ -835,6 +844,37 @@ index 0000000..3ae2d52
 +    }
 +}
 +
++fn read_model_sidecar_file(path: &Path, expected_agent: &str) -> Option<(String, Option<String>)> {
++    let raw = std::fs::read_to_string(path).ok()?;
++    let sidecar: ModelSidecar = serde_json::from_str(&raw).ok()?;
++    if !sidecar.agent.is_empty() && sidecar.agent != expected_agent {
++        return None;
++    }
++    let model = sidecar.model.trim().to_string();
++    if !is_valid_model_value(&model) {
++        return None;
++    }
++    let effort = sidecar
++        .effort
++        .as_deref()
++        .map(|s| s.trim().to_ascii_lowercase())
++        .filter(|s| is_valid_effort_value(s));
++    Some((model, effort))
++}
++
++fn read_model_sidecar(pane_id: PaneId, expected_agent: &str) -> Option<(String, Option<String>)> {
++    read_model_sidecar_file(
++        &agent_pid_sidecar_dir().join(format!("{pane_id}.model")),
++        expected_agent,
++    )
++    .or_else(|| {
++        read_model_sidecar_file(
++            &agent_sidecar_dir().join(format!("{pane_id}.model")),
++            expected_agent,
++        )
++    })
++}
++
 +fn is_valid_session_id(s: &str) -> bool {
 +    let s = s.trim();
 +    !s.is_empty()
@@ -844,26 +884,50 @@ index 0000000..3ae2d52
 +            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 +}
 +
-+fn extract_flag_value(argv: &[String], flags: &[&str]) -> Option<String> {
++fn is_valid_model_value(s: &str) -> bool {
++    let s = s.trim();
++    !s.is_empty()
++        && s.len() <= 120
++        && !s.starts_with('-')
++        && s.chars().all(|c| {
++            c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | ':' | '/' | '(' | ')' | '-')
++        })
++}
++
++fn is_valid_effort_value(s: &str) -> bool {
++    matches!(
++        s.trim().to_ascii_lowercase().as_str(),
++        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
++    )
++}
++
++fn extract_flag_value_with<F>(argv: &[String], flags: &[&str], valid: F) -> Option<String>
++where
++    F: Fn(&str) -> bool,
++{
 +    let mut i = 1;
 +    while i < argv.len() {
 +        let arg = &argv[i];
 +        for &flag in flags {
 +            if arg == flag {
 +                if let Some(next) = argv.get(i + 1) {
-+                    if is_valid_session_id(next) {
-+                        return Some(next.clone());
++                    if valid(next) {
++                        return Some(next.trim().to_string());
 +                    }
 +                }
 +            } else if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
-+                if is_valid_session_id(rest) {
-+                    return Some(rest.to_string());
++                if valid(rest) {
++                    return Some(rest.trim().to_string());
 +                }
 +            }
 +        }
 +        i += 1;
 +    }
 +    None
++}
++
++fn extract_flag_value(argv: &[String], flags: &[&str]) -> Option<String> {
++    extract_flag_value_with(argv, flags, is_valid_session_id)
 +}
 +
 +fn strip_flags(argv: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Vec<String> {
@@ -899,6 +963,274 @@ index 0000000..3ae2d52
 +    out
 +}
 +
++fn is_agy_subagent_first_line(first_line: &str) -> bool {
++    first_line.contains("\"source\":\"SYSTEM\"")
++}
++
++fn is_agy_subagent(sid: &str) -> bool {
++    if !is_valid_session_id(sid) {
++        return false;
++    }
++    let tr = match dirs_next::home_dir() {
++        Some(h) => h
++            .join(".gemini")
++            .join("antigravity-cli")
++            .join("brain")
++            .join(sid)
++            .join(".system_generated")
++            .join("logs")
++            .join("transcript.jsonl"),
++        None => return false,
++    };
++    let f = match std::fs::File::open(tr) {
++        Ok(f) => f,
++        Err(_) => return false,
++    };
++    let mut reader = std::io::BufReader::new(f);
++    let mut first_line = String::new();
++    if reader.read_line(&mut first_line).is_ok() {
++        is_agy_subagent_first_line(&first_line)
++    } else {
++        false
++    }
++}
++
++fn lookup_claude_pid_session(pid: u32) -> Option<String> {
++    let path = dirs_next::home_dir()?
++        .join(".claude")
++        .join("sessions")
++        .join(format!("{pid}.json"));
++    let raw = std::fs::read_to_string(path).ok()?;
++    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
++    let sid = val.get("sessionId")?.as_str()?.trim();
++    if is_valid_session_id(sid) {
++        Some(sid.to_string())
++    } else {
++        None
++    }
++}
++
++fn parse_claude_model_and_effort_from_chunk(chunk: &str) -> (Option<String>, Option<String>) {
++    let mut model: Option<String> = None;
++    let mut effort: Option<String> = None;
++    for line in chunk.lines().rev() {
++        if !line.contains("\"model\"") && !line.contains("\"effort") {
++            continue;
++        }
++        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
++            continue;
++        };
++        if model.is_none() {
++            let m = row
++                .get("message")
++                .and_then(|msg| msg.get("model"))
++                .and_then(|v| v.as_str())
++                .or_else(|| row.get("model").and_then(|v| v.as_str()));
++            if let Some(m) = m {
++                let m = m.trim();
++                if !m.starts_with('<') && is_valid_model_value(m) {
++                    model = Some(m.to_string());
++                }
++            }
++        }
++        if effort.is_none() {
++            let e = row
++                .get("effortLevel")
++                .and_then(|v| v.as_str())
++                .or_else(|| row.get("effort").and_then(|v| v.as_str()));
++            if let Some(e) = e {
++                let e_low = e.trim().to_ascii_lowercase();
++                if is_valid_effort_value(&e_low) {
++                    effort = Some(e_low);
++                }
++            }
++        }
++        if model.is_some() && effort.is_some() {
++            break;
++        }
++    }
++    (model, effort)
++}
++
++fn lookup_claude_session_model_and_effort(
++    sid: &str,
++    cwd: Option<&str>,
++) -> (Option<String>, Option<String>) {
++    if !is_valid_session_id(sid) {
++        return (None, None);
++    }
++    let projects_dir = match dirs_next::home_dir() {
++        Some(h) => h.join(".claude").join("projects"),
++        None => return (None, None),
++    };
++    if !projects_dir.is_dir() {
++        return (None, None);
++    }
++
++    let filename = format!("{sid}.jsonl");
++    let mut jsonl_path: Option<PathBuf> = None;
++    if let Some(dir) = cwd {
++        let slug: String = dir
++            .chars()
++            .map(|c| {
++                if c.is_ascii_alphanumeric() || c == '-' {
++                    c
++                } else {
++                    '-'
++                }
++            })
++            .collect();
++        let cand = projects_dir.join(slug).join(&filename);
++        if cand.is_file() {
++            jsonl_path = Some(cand);
++        }
++    }
++    if jsonl_path.is_none() {
++        if let Ok(entries) = std::fs::read_dir(&projects_dir) {
++            for entry in entries.flatten() {
++                let cand = entry.path().join(&filename);
++                if cand.is_file() {
++                    jsonl_path = Some(cand);
++                    break;
++                }
++            }
++        }
++    }
++    let Some(path) = jsonl_path else {
++        return (None, None);
++    };
++
++    let Ok(mut f) = std::fs::File::open(&path) else {
++        return (None, None);
++    };
++    let Ok(meta) = f.metadata() else {
++        return (None, None);
++    };
++    let file_len = meta.len();
++    let mut found = (None, None);
++    for tail in [262_144u64, 2_097_152u64] {
++        let start = file_len.saturating_sub(tail);
++        if f.seek(SeekFrom::Start(start)).is_err() {
++            break;
++        }
++        let mut buf = Vec::new();
++        if f.read_to_end(&mut buf).is_err() {
++            break;
++        }
++        let chunk = String::from_utf8_lossy(&buf);
++        let (m, e) = parse_claude_model_and_effort_from_chunk(&chunk);
++        if found.0.is_none() {
++            found.0 = m;
++        }
++        if found.1.is_none() {
++            found.1 = e;
++        }
++        if (found.0.is_some() && found.1.is_some()) || start == 0 {
++            break;
++        }
++    }
++    found
++}
++
++fn lookup_codex_thread_info(sid: &str) -> (bool, Option<String>, Option<String>) {
++    if !is_valid_session_id(sid) {
++        return (false, None, None);
++    }
++    let db = match dirs_next::home_dir() {
++        Some(h) => h.join(".codex").join("state_5.sqlite"),
++        None => return (false, None, None),
++    };
++    if !db.is_file() {
++        return (false, None, None);
++    }
++    let esc_sid = sid.replace('\'', "''");
++    let query = format!(
++        "SELECT coalesce(source,''), coalesce(attached_thread_parent_id,''), coalesce(model,''), coalesce(reasoning_effort,'') FROM threads WHERE id = '{}' LIMIT 1;",
++        esc_sid
++    );
++    let output = match std::process::Command::new("sqlite3")
++        .arg("-readonly")
++        .arg("-noheader")
++        .arg("-separator")
++        .arg("\x1f")
++        .arg("-cmd")
++        .arg(".timeout 300")
++        .arg(&db)
++        .arg(&query)
++        .output()
++    {
++        Ok(o) if o.status.success() => o,
++        _ => return (false, None, None),
++    };
++    let line = String::from_utf8_lossy(&output.stdout);
++    let line = line.trim_end_matches(&['\r', '\n'][..]);
++    if line.is_empty() {
++        return (false, None, None);
++    }
++    let mut parts = line.split('\x1f');
++    let src = parts.next().unwrap_or("");
++    let parent_id = parts.next().unwrap_or("");
++    let raw_model = parts.next().unwrap_or("").trim();
++    let raw_effort = parts.next().unwrap_or("").trim().to_ascii_lowercase();
++    let is_sub = !parent_id.is_empty() || src.contains("subagent");
++    let model = if is_valid_model_value(raw_model) {
++        Some(raw_model.to_string())
++    } else {
++        None
++    };
++    let effort = if is_valid_effort_value(&raw_effort) {
++        Some(raw_effort)
++    } else {
++        None
++    };
++    (is_sub, model, effort)
++}
++
++fn lookup_pi_session_id(cwd: Option<&str>) -> Option<String> {
++    let dir = cwd?;
++    let trimmed = dir.trim_matches('/');
++    if trimmed.is_empty() {
++        return None;
++    }
++    let slug = format!("--{}--", trimmed.replace('/', "-"));
++    let sdir = dirs_next::home_dir()?
++        .join(".pi")
++        .join("agent")
++        .join("sessions")
++        .join(slug);
++    if !sdir.is_dir() {
++        return None;
++    }
++    let mut best: Option<(std::time::SystemTime, String)> = None;
++    for entry in std::fs::read_dir(&sdir).ok()?.flatten() {
++        let path = entry.path();
++        if !path.is_file() {
++            continue;
++        }
++        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
++            continue;
++        };
++        let Some(stem) = name.strip_suffix(".jsonl") else {
++            continue;
++        };
++        let Some((_, id_part)) = stem.rsplit_once('_') else {
++            continue;
++        };
++        if !is_valid_session_id(id_part) {
++            continue;
++        }
++        let mtime = entry
++            .metadata()
++            .ok()
++            .and_then(|m| m.modified().ok())
++            .unwrap_or(std::time::UNIX_EPOCH);
++        if best.as_ref().map_or(true, |(prev, _)| mtime > *prev) {
++            best = Some((mtime, id_part.to_string()));
++        }
++    }
++    best.map(|(_, id)| id)
++}
++
 +fn lookup_opencode_session_id(cwd: Option<&str>, title: &str) -> Option<String> {
 +    let raw_title = title.strip_prefix("OC | ")?.trim();
 +    if raw_title.is_empty() {
@@ -923,38 +1255,42 @@ index 0000000..3ae2d52
 +    }
 +
 +    let esc_prefix = prefix.replace('\'', "''");
-+    let query = match cwd {
-+        Some(dir) if !dir.is_empty() => {
-+            let esc_dir = dir.replace('\'', "''");
-+            format!(
-+                "SELECT id FROM session WHERE directory = '{}' AND title LIKE '{}%' ORDER BY time_updated DESC LIMIT 1;",
-+                esc_dir, esc_prefix
-+            )
-+        }
-+        _ => format!(
-+            "SELECT id FROM session WHERE title LIKE '{}%' ORDER BY time_updated DESC LIMIT 1;",
-+            esc_prefix
-+        ),
-+    };
++    // Check session_v2 first (newer OpenCode), then legacy session; ALWAYS exclude subagents (parent_id IS NULL).
++    for table in ["session_v2", "session"] {
++        let query = match cwd {
++            Some(dir) if !dir.is_empty() => {
++                let esc_dir = dir.replace('\'', "''");
++                format!(
++                    "SELECT id FROM {table} WHERE parent_id IS NULL AND directory = '{}' AND title LIKE '{}%' ORDER BY time_updated DESC LIMIT 1;",
++                    esc_dir, esc_prefix
++                )
++            }
++            _ => format!(
++                "SELECT id FROM {table} WHERE parent_id IS NULL AND title LIKE '{}%' ORDER BY time_updated DESC LIMIT 1;",
++                esc_prefix
++            ),
++        };
 +
-+    let output = std::process::Command::new("sqlite3")
-+        .arg("-readonly")
-+        .arg("-noheader")
-+        .arg("-cmd")
-+        .arg(".timeout 500")
-+        .arg(&db)
-+        .arg(&query)
-+        .output()
-+        .ok()?;
-+    if !output.status.success() {
-+        return None;
++        let Ok(output) = std::process::Command::new("sqlite3")
++            .arg("-readonly")
++            .arg("-noheader")
++            .arg("-cmd")
++            .arg(".timeout 500")
++            .arg(&db)
++            .arg(&query)
++            .output()
++        else {
++            continue;
++        };
++        if !output.status.success() {
++            continue;
++        }
++        let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
++        if is_valid_session_id(&id) {
++            return Some(id);
++        }
 +    }
-+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-+    if is_valid_session_id(&id) {
-+        Some(id)
-+    } else {
-+        None
-+    }
++    None
 +}
 +
 +fn detect_resume_command(
@@ -983,19 +1319,34 @@ index 0000000..3ae2d52
 +            let mut cmd = vec!["agy".to_string()];
 +            cmd.extend(strip_flags(
 +                argv,
-+                &["--conversation", "--resume", "-r"],
++                &["--conversation", "--resume", "-r", "--model"],
 +                &["--continue", "-c"],
 +            ));
 +            let sid = pid_sidecar
 +                .as_ref()
-+                .filter(|s| s.agent == "agy" && is_valid_session_id(&s.session_id))
++                .filter(|s| {
++                    s.agent == "agy"
++                        && is_valid_session_id(&s.session_id)
++                        && !is_agy_subagent(&s.session_id)
++                })
 +                .map(|s| s.session_id.clone())
 +                .or_else(|| extract_flag_value(argv, &["--conversation", "--resume", "-r"]))
 +                .or_else(|| {
 +                    legacy_sidecar()
-+                        .filter(|s| s.agent == "agy" && is_valid_session_id(&s.session_id))
++                        .filter(|s| {
++                            s.agent == "agy"
++                                && is_valid_session_id(&s.session_id)
++                                && !is_agy_subagent(&s.session_id)
++                        })
 +                        .map(|s| s.session_id)
 +                });
++            let model = read_model_sidecar(pane_id, "agy")
++                .map(|(m, _)| m)
++                .or_else(|| extract_flag_value_with(argv, &["--model"], is_valid_model_value));
++            if let Some(m) = model {
++                cmd.push("--model".to_string());
++                cmd.push(m);
++            }
 +            if let Some(id) = &sid {
 +                cmd.push("--resume".to_string());
 +                cmd.push(id.clone());
@@ -1006,19 +1357,38 @@ index 0000000..3ae2d52
 +            let mut cmd = vec!["claude".to_string()];
 +            cmd.extend(strip_flags(
 +                argv,
-+                &["--resume", "-r"],
++                &["--resume", "-r", "--model", "--effort"],
 +                &["--continue", "-c"],
 +            ));
 +            let sid = pid_sidecar
 +                .as_ref()
 +                .filter(|s| s.agent == "claude" && is_valid_session_id(&s.session_id))
 +                .map(|s| s.session_id.clone())
++                .or_else(|| lookup_claude_pid_session(fg.pid))
 +                .or_else(|| extract_flag_value(argv, &["--resume", "-r"]))
 +                .or_else(|| {
 +                    legacy_sidecar()
 +                        .filter(|s| s.agent == "claude" && is_valid_session_id(&s.session_id))
 +                        .map(|s| s.session_id)
 +                });
++            let (hist_model, hist_effort) = sid
++                .as_deref()
++                .map(|id| lookup_claude_session_model_and_effort(id, cwd))
++                .unwrap_or((None, None));
++            let model = hist_model
++                .or_else(|| extract_flag_value_with(argv, &["--model"], is_valid_model_value));
++            let effort = hist_effort.or_else(|| {
++                extract_flag_value_with(argv, &["--effort"], is_valid_effort_value)
++                    .map(|e| e.to_ascii_lowercase())
++            });
++            if let Some(m) = model {
++                cmd.push("--model".to_string());
++                cmd.push(m);
++            }
++            if let Some(e) = effort {
++                cmd.push("--effort".to_string());
++                cmd.push(e);
++            }
 +            if let Some(id) = &sid {
 +                cmd.push("--resume".to_string());
 +                cmd.push(id.clone());
@@ -1027,6 +1397,7 @@ index 0000000..3ae2d52
 +        }
 +        "codex" => {
 +            let mut existing_id: Option<String> = None;
++            let mut argv_model: Option<String> = None;
 +            let mut preserved: Vec<String> = Vec::new();
 +            let mut i = 1;
 +            while i < argv.len() {
@@ -1049,24 +1420,70 @@ index 0000000..3ae2d52
 +                    i += 1;
 +                    continue;
 +                }
++                if arg == "-m" || arg == "--model" {
++                    if let Some(next) = argv.get(i + 1) {
++                        if is_valid_model_value(next) {
++                            argv_model = Some(next.trim().to_string());
++                            i += 2;
++                            continue;
++                        }
++                    }
++                    i += 1;
++                    continue;
++                }
++                if let Some(rest) = arg.strip_prefix("--model=") {
++                    if is_valid_model_value(rest) {
++                        argv_model = Some(rest.trim().to_string());
++                    }
++                    i += 1;
++                    continue;
++                }
++                if (arg == "-c" || arg == "--config") && i + 1 < argv.len() {
++                    let kv = &argv[i + 1];
++                    if kv.starts_with("model=") || kv.starts_with("model_reasoning_effort=") {
++                        i += 2;
++                        continue;
++                    }
++                }
 +                preserved.push(arg.clone());
 +                i += 1;
 +            }
 +            let sid = pid_sidecar
 +                .as_ref()
-+                .filter(|s| s.agent == "codex" && is_valid_session_id(&s.session_id))
++                .filter(|s| {
++                    s.agent == "codex"
++                        && is_valid_session_id(&s.session_id)
++                        && !lookup_codex_thread_info(&s.session_id).0
++                })
 +                .map(|s| s.session_id.clone())
 +                .or(existing_id)
 +                .or_else(|| {
 +                    legacy_sidecar()
-+                        .filter(|s| s.agent == "codex" && is_valid_session_id(&s.session_id))
++                        .filter(|s| {
++                            s.agent == "codex"
++                                && is_valid_session_id(&s.session_id)
++                                && !lookup_codex_thread_info(&s.session_id).0
++                        })
 +                        .map(|s| s.session_id)
 +                });
++            let (_, db_model, db_effort) = sid
++                .as_deref()
++                .map(lookup_codex_thread_info)
++                .unwrap_or((false, None, None));
++            let model = db_model.or(argv_model);
 +            let mut cmd = vec!["codex".to_string(), "resume".to_string()];
 +            if let Some(id) = &sid {
 +                cmd.push(id.clone());
 +            } else {
 +                cmd.push("--last".to_string());
++            }
++            if let Some(m) = model {
++                cmd.push("-m".to_string());
++                cmd.push(m);
++            }
++            if let Some(e) = db_effort {
++                cmd.push("-c".to_string());
++                cmd.push(format!("model_reasoning_effort={e}"));
 +            }
 +            cmd.extend(preserved);
 +            (Some(cmd), Some("codex".to_string()), sid)
@@ -1094,6 +1511,24 @@ index 0000000..3ae2d52
 +                cmd.push(id.clone());
 +            }
 +            (Some(cmd), Some("opencode".to_string()), sid)
++        }
++        "pi" => {
++            // pi --session <id> natively restores model_change + thinking_level_change from its JSONL.
++            let mut cmd = vec!["pi".to_string()];
++            cmd.extend(strip_flags(
++                argv,
++                &["--session", "--session-id", "--model", "--provider"],
++                &["--continue", "-c", "--resume", "-r"],
++            ));
++            let sid = extract_flag_value(argv, &["--session", "--session-id"])
++                .or_else(|| lookup_pi_session_id(cwd));
++            if let Some(id) = &sid {
++                cmd.push("--session".to_string());
++                cmd.push(id.clone());
++            } else {
++                cmd.push("--continue".to_string());
++            }
++            (Some(cmd), Some("pi".to_string()), sid)
 +        }
 +        _ => {
 +            if alt_screen && !argv.is_empty() && !is_shell_name(&prog) {
@@ -1159,8 +1594,13 @@ index 0000000..3ae2d52
 +                        .and_then(|u| url_to_path_string(&u));
 +                }
 +                alt_screen = pane.is_alt_screen_active();
-+                let (argv, kind, sid) =
-+                    detect_resume_command(entry.pane_id, &pane, cwd.as_deref(), &entry.title, alt_screen);
++                let (argv, kind, sid) = detect_resume_command(
++                    entry.pane_id,
++                    &pane,
++                    cwd.as_deref(),
++                    &entry.title,
++                    alt_screen,
++                );
 +                resume_argv = argv;
 +                agent_kind = kind;
 +                agent_session_id = sid;
@@ -1386,7 +1826,9 @@ index 0000000..3ae2d52
 +    match node {
 +        SavedNode::Empty => PaneNode::Empty,
 +        SavedNode::Split { left, right, node } => PaneNode::Split {
-+            left: Box::new(build_pane_node(left, window_id, tab_id, workspace, next_idx)),
++            left: Box::new(build_pane_node(
++                left, window_id, tab_id, workspace, next_idx,
++            )),
 +            right: Box::new(build_pane_node(
 +                right, window_id, tab_id, workspace, next_idx,
 +            )),
@@ -1417,9 +1859,9 @@ index 0000000..3ae2d52
 +
 +fn shell_quote(arg: &str) -> String {
 +    if !arg.is_empty()
-+        && arg
-+            .chars()
-+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '=' | ':' | '@'))
++        && arg.chars().all(|c| {
++            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '=' | ':' | '@')
++        })
 +    {
 +        arg.to_string()
 +    } else {
@@ -1480,8 +1922,8 @@ index 0000000..3ae2d52
 +
 +        if let Some(argv) = &leaf.resume_argv {
 +            if !argv.is_empty() {
-+                let delay = AGENT_LAUNCH_BASE_DELAY_MS
-+                    + (*agent_launch_counter * AGENT_LAUNCH_STAGGER_MS);
++                let delay =
++                    AGENT_LAUNCH_BASE_DELAY_MS + (*agent_launch_counter * AGENT_LAUNCH_STAGGER_MS);
 +                *agent_launch_counter += 1;
 +                pending_launches.push((Arc::clone(&pane), argv.clone(), delay));
 +            }
@@ -1506,7 +1948,13 @@ index 0000000..3ae2d52
 +    }
 +
 +    let mut next_idx = 0usize;
-+    let pane_node = build_pane_node(&saved_tab.tree, window_id, tab.tab_id(), workspace, &mut next_idx);
++    let pane_node = build_pane_node(
++        &saved_tab.tree,
++        window_id,
++        tab.tab_id(),
++        workspace,
++        &mut next_idx,
++    );
 +
 +    mux.add_tab_no_panes(&tab);
 +    tab.sync_with_pane_tree(tab_size, pane_node, |entry| {
@@ -1666,6 +2114,54 @@ index 0000000..3ae2d52
 +        assert!(s.pixel_width >= s.cols);
 +        assert!(s.pixel_height >= s.rows);
 +        assert_eq!(s.dpi, 72);
++    }
++
++    #[test]
++    fn shell_quoting_handles_model_labels() {
++        let argv = vec![
++            "agy".to_string(),
++            "--dangerously-skip-permissions".to_string(),
++            "--model".to_string(),
++            "Gemini Helium (XHigh)".to_string(),
++            "--resume".to_string(),
++            "2b410259-62d9-4432-b873-bfafcec2ddb1".to_string(),
++        ];
++        assert_eq!(
++            shell_join_argv(&argv),
++            "agy --dangerously-skip-permissions --model 'Gemini Helium (XHigh)' --resume 2b410259-62d9-4432-b873-bfafcec2ddb1"
++        );
++    }
++
++    #[test]
++    fn model_and_subagent_helpers_validate_correctly() {
++        assert!(is_valid_model_value("Gemini Helium (XHigh)"));
++        assert!(is_valid_model_value("claude-fable-5-2"));
++        assert!(is_valid_model_value(
++            "amazon-bedrock/us.anthropic.claude-opus-4-7:xhigh"
++        ));
++        assert!(!is_valid_model_value("-bad"));
++        assert!(!is_valid_model_value("foo;rm -rf /"));
++        assert!(is_agy_subagent_first_line(
++            r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE"}"#
++        ));
++        assert!(!is_agy_subagent_first_line(
++            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT"}"#
++        ));
++    }
++
++    #[test]
++    fn claude_jsonl_chunk_extracts_real_model_and_effort() {
++        let chunk = concat!(
++            r#"{"message":{"model":"claude-fable-5-1"},"effortLevel":"high"}"#,
++            "\n",
++            r#"{"message":{"model":"claude-fable-5-2"},"effortLevel":"max"}"#,
++            "\n",
++            r#"{"message":{"model":"<synthetic>"}}"#,
++            "\n"
++        );
++        let (model, effort) = parse_claude_model_and_effort_from_chunk(chunk);
++        assert_eq!(model.as_deref(), Some("claude-fable-5-2"));
++        assert_eq!(effort.as_deref(), Some("max"));
 +    }
 +}
 diff --git a/wezterm-gui/src/termwindow/mod.rs b/wezterm-gui/src/termwindow/mod.rs
