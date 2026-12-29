@@ -3642,10 +3642,10 @@ index 0bf46f4..89b73b5 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..05e9276
+index 0000000..43972a4
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,4153 @@
+@@ -0,0 +1,4157 @@
 +#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
@@ -3986,6 +3986,7 @@ index 0000000..05e9276
 +}
 +
 +/// Returns the (start_idx, end_idx_inclusive) tab index span of `group_id` in `tab_ids`.
++#[allow(dead_code)]
 +pub fn group_span_in_ids(tab_ids: &[TabId], group_id: u64) -> Option<(usize, usize)> {
 +    let tab_groups = snapshot_window_groups(tab_ids);
 +    group_span_in_groups(&tab_groups, group_id, 0)
@@ -4420,6 +4421,7 @@ index 0000000..05e9276
 +}
 +
 +/// Pure helper computing a contiguous block reorder for unit testing and `MuxWindow` moves.
++#[allow(dead_code)]
 +pub fn reorder_block_indices(
 +    len: usize,
 +    block_start: usize,
@@ -5014,6 +5016,7 @@ index 0000000..05e9276
 +}
 +
 +/// Atomically moves an entire tab group so it sits starting before `insert_before_idx`.
++#[allow(dead_code)]
 +pub fn move_group_block(window_id: WindowId, group_id: u64, insert_before_idx: usize) -> bool {
 +    let mux = Mux::get();
 +    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
@@ -5101,6 +5104,7 @@ index 0000000..05e9276
 +}
 +
 +/// Moves a single tab to `target_idx` and sets its group membership cleanly.
++#[allow(dead_code)]
 +pub fn move_single_tab_with_group(
 +    window_id: WindowId,
 +    tab_id: TabId,
@@ -7127,7 +7131,8 @@ index 0000000..05e9276
 +        for (i, g) in tab_groups.iter().enumerate().take(pinned) {
 +            assert_eq!(
 +                *g, None,
-+                "pinned tab at index {i} must never belong to a group"
++                "pinned tab at index {} must never belong to a group",
++                i
 +            );
 +        }
 +        let mut closed: HashSet<u64> = HashSet::new();
@@ -7140,7 +7145,10 @@ index 0000000..05e9276
 +                if let Some(ng) = g {
 +                    assert!(
 +                        !closed.contains(&ng),
-+                        "group {ng} is non-contiguous at index {i}: {tab_groups:?}"
++                        "group {} is non-contiguous at index {}: {:?}",
++                        ng,
++                        i,
++                        tab_groups
 +                    );
 +                }
 +                prev = g;
@@ -7678,16 +7686,11 @@ index 0000000..05e9276
 +        // followed by post-move pinned=3 normalization strips G1_b's group and keeps G1 contiguous!
 +        let groups = vec![None, None, Some(1), Some(1), Some(1)];
 +        let plan = plan_external_tab_move(&groups, 3, 2, 2).expect("move plan");
++        let moved_group = plan.moved_tab_group;
 +        let after_order = plan.order.unwrap();
 +        let mut after_groups: Vec<Option<u64>> = after_order
 +            .iter()
-+            .map(|&orig| {
-+                if orig == 3 {
-+                    plan.moved_tab_group
-+                } else {
-+                    groups[orig]
-+                }
-+            })
++            .map(|&orig| if orig == 3 { moved_group } else { groups[orig] })
 +            .collect();
 +        // Now wezterm-pin-tab's pinned prefix grows from 2 -> 3
 +        let repair = plan_group_contiguity_repair(&after_groups, 3);
@@ -7722,12 +7725,13 @@ index 0000000..05e9276
 +        // 4. Attempting to ungroup the middle tab of [G1, G1, G1] in place refuses to split G1
 +        let three_g = vec![Some(1), Some(1), Some(1)];
 +        let mut_plan = plan_single_tab_mutation(&three_g, 1, 1, None, 0).expect("ungroup middle");
++        let final_group = mut_plan.final_group;
 +        let order_m = mut_plan.order.expect("must move out of middle");
 +        let groups_m: Vec<Option<u64>> = order_m
 +            .iter()
 +            .map(|&orig| {
 +                if orig == 1 {
-+                    mut_plan.final_group
++                    final_group
 +                } else {
 +                    three_g[orig]
 +                }
