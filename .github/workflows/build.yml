@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - 'patches/**'
+      - 'assets/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
     inputs:
@@ -46,7 +47,7 @@ jobs:
             echo "Failed to resolve upstream wezterm/wezterm main HEAD" >&2
             exit 1
           fi
-          PATCH_SHA=$(sha256sum patches/pane-glow.patch | awk '{print substr($1,1,8)}')
+          PATCH_SHA=$(cat patches/pane-glow.patch assets/wezterm-glow.icns assets/wezterm-glow.png | sha256sum | awk '{print substr($1,1,8)}')
           TAG="glow-${UPSTREAM_SHA:0:8}-${PATCH_SHA}"
 
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
@@ -87,12 +88,13 @@ jobs:
           git checkout --detach FETCH_HEAD
           git submodule update --init --recursive --depth 1
 
-      - name: Apply pane-glow patch
+      - name: Apply pane-glow patch and golden-glow icon
         working-directory: wezterm
         run: |
           set -euo pipefail
           git apply --check ../patch-repo/patches/pane-glow.patch
           git apply ../patch-repo/patches/pane-glow.patch
+          cp ../patch-repo/assets/wezterm-glow.png assets/icon/terminal.png
           git status --short
 
       - name: Setup Rust stable
@@ -110,6 +112,14 @@ jobs:
           set -euo pipefail
           cargo build --release -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
 
+      - name: Run unit tests for patched modules
+        working-directory: wezterm
+        run: |
+          set -euo pipefail
+          cargo test --release -p mux
+          cargo test --release -p wezterm-gui session::tests
+          cargo test --release -p wezterm-gui tab_groups::tests
+
       - name: Assemble WezTerm.app bundle and archive
         run: |
           set -euo pipefail
@@ -118,7 +128,7 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
           cp wezterm/assets/macos/WezTerm.app/Contents/Info.plist "$APP/Contents/Info.plist"
-          cp wezterm/assets/macos/WezTerm.app/Contents/Resources/terminal.icns "$APP/Contents/Resources/terminal.icns"
+          cp patch-repo/assets/wezterm-glow.icns "$APP/Contents/Resources/terminal.icns"
           if [ -d wezterm/assets/shell-completion ]; then
             cp -R wezterm/assets/shell-completion "$APP/Contents/Resources/shell-completion"
           fi

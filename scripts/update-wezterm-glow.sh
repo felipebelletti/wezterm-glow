@@ -148,6 +148,9 @@ fi
 
 if mv "$STAGED_SAME_FS" "$TARGET_APP"; then
   rm -rf "$BACKUP_APP"
+  # Refresh Finder / Dock icon cache for the updated bundle
+  touch "$TARGET_APP"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
 else
   # Roll back if final rename somehow failed
   if [ -d "$BACKUP_APP" ]; then

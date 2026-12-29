@@ -582,10 +582,10 @@ index 17d6488..6c4079a 100644
              con.terminate_message_loop();
 diff --git a/wezterm-gui/src/session.rs b/wezterm-gui/src/session.rs
 new file mode 100644
-index 0000000..f5e9b27
+index 0000000..b11ac37
 --- /dev/null
 +++ b/wezterm-gui/src/session.rs
-@@ -0,0 +1,1578 @@
+@@ -0,0 +1,1587 @@
 +use anyhow::{anyhow, Context};
 +use chrono::Utc;
 +use mux::domain::Domain;
@@ -633,6 +633,8 @@ index 0000000..f5e9b27
 +    title: String,
 +    size: TerminalSize,
 +    tree: SavedNode,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    group: Option<crate::termwindow::tab_groups::SavedTabGroup>,
 +}
 +
 +#[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1699,6 +1701,7 @@ index 0000000..f5e9b27
 +                title: tab.get_title(),
 +                size: sanitize_size(tab.get_size()),
 +                tree,
++                group: crate::termwindow::tab_groups::saved_group_for_tab(tab.tab_id()),
 +            });
 +        }
 +
@@ -2007,6 +2010,8 @@ index 0000000..f5e9b27
 +        let builder = mux.new_empty_window(Some(saved_win.workspace.clone()), None);
 +        let window_id = *builder;
 +        let mut added_tabs = 0usize;
++        let mut restored_groups: Vec<(mux::tab::TabId, Option<crate::termwindow::tab_groups::SavedTabGroup>)> =
++            Vec::new();
 +
 +        for saved_tab in &saved_win.tabs {
 +            match restore_single_tab(
@@ -2019,7 +2024,10 @@ index 0000000..f5e9b27
 +            )
 +            .await
 +            {
-+                Ok(_) => added_tabs += 1,
++                Ok(tab) => {
++                    added_tabs += 1;
++                    restored_groups.push((tab.tab_id(), saved_tab.group.clone()));
++                }
 +                Err(err) => {
 +                    log::error!("session: failed to restore tab: {:#}", err);
 +                }
@@ -2027,6 +2035,7 @@ index 0000000..f5e9b27
 +        }
 +
 +        if added_tabs > 0 {
++            crate::termwindow::tab_groups::restore_window_groups(&restored_groups);
 +            if let Some(mut win) = mux.get_window_mut(window_id) {
 +                if !saved_win.title.is_empty() {
 +                    win.set_title(&saved_win.title);
@@ -2164,11 +2173,333 @@ index 0000000..f5e9b27
 +        assert_eq!(effort.as_deref(), Some("max"));
 +    }
 +}
+diff --git a/wezterm-gui/src/tabbar.rs b/wezterm-gui/src/tabbar.rs
+index 2fc9bf9..dff99ff 100644
+--- a/wezterm-gui/src/tabbar.rs
++++ b/wezterm-gui/src/tabbar.rs
+@@ -2,10 +2,11 @@ use crate::termwindow::{PaneInformation, TabInformation, UIItem, UIItemType};
+ use config::{ConfigHandle, TabBarColors};
+ use finl_unicode::grapheme_clusters::Graphemes;
+ use mlua::FromLua;
++use std::collections::HashMap;
+ use std::sync::LazyLock;
+ use std::time::{Duration, Instant};
+-use termwiz::cell::{unicode_column_width, Cell, CellAttributes};
+-use termwiz::color::{AnsiColor, ColorSpec};
++use termwiz::cell::{unicode_column_width, Cell, CellAttributes, Intensity};
++use termwiz::color::{AnsiColor, ColorSpec, SrgbaTuple};
+ use termwiz::escape::csi::Sgr;
+ use termwiz::escape::parser::Parser;
+ use termwiz::escape::{Action, ControlCode, CSI};
+@@ -14,10 +15,20 @@ use termwiz_funcs::{format_as_escapes, FormatColor, FormatItem};
+ use wezterm_term::{Line, Progress};
+ use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct TabGroupSpan {
++    pub group_id: u64,
++    pub start_x: usize,
++    pub end_x: usize,
++    pub rgb: (u8, u8, u8),
++    pub collapsed: bool,
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct TabBarState {
+     line: Line,
+     items: Vec<TabEntry>,
++    group_spans: Vec<TabGroupSpan>,
+     /// When a tab shows the built-in indeterminate progress spinner, the instant
+     /// at which the tab bar should be rebuilt to advance to the next frame;
+     /// None when no spinner is visible.
+@@ -30,6 +41,7 @@ pub enum TabBarItem {
+     LeftStatus,
+     RightStatus,
+     Tab { tab_idx: usize, active: bool },
++    TabGroup { group_id: u64 },
+     NewTabButton,
+     WindowButton(IntegratedTitleButton),
+ }
+@@ -38,8 +50,8 @@ pub enum TabBarItem {
+ pub struct TabEntry {
+     pub item: TabBarItem,
+     pub title: Line,
+-    x: usize,
+-    width: usize,
++    pub x: usize,
++    pub width: usize,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -313,6 +325,7 @@ impl TabBarState {
+                 x: 1,
+                 width: 1,
+             }],
++            group_spans: vec![],
+             next_progress_frame_due: None,
+         }
+     }
+@@ -325,6 +338,10 @@ impl TabBarState {
+         &self.items
+     }
+ 
++    pub fn group_spans(&self) -> &[TabGroupSpan] {
++        &self.group_spans
++    }
++
+     pub fn next_progress_frame_due(&self) -> Option<Instant> {
+         self.next_progress_frame_due
+     }
+@@ -467,6 +484,54 @@ impl TabBarState {
+ 
+         let mut active_tab_no = 0;
+ 
++        if !tab_info.is_empty() {
++            let live_ids: Vec<mux::tab::TabId> = tab_info.iter().map(|t| t.tab_id).collect();
++            crate::termwindow::tab_groups::prune_tabs_for_window(&live_ids);
++        }
++
++        let tab_groups: Vec<Option<crate::termwindow::tab_groups::TabGroup>> = tab_info
++            .iter()
++            .map(|t| crate::termwindow::tab_groups::group_for_tab(t.tab_id))
++            .collect();
++
++        let mut group_member_counts: HashMap<u64, usize> = HashMap::new();
++        for g in tab_groups.iter().flatten() {
++            *group_member_counts.entry(g.id).or_insert(0) += 1;
++        }
++
++        let tab_hidden: Vec<bool> = tab_info
++            .iter()
++            .enumerate()
++            .map(|(i, tab)| {
++                !tab.is_active
++                    && tab_groups[i]
++                        .as_ref()
++                        .map(|g| g.collapsed)
++                        .unwrap_or(false)
++            })
++            .collect();
++
++        let mut total_chip_cells = 0usize;
++        if config.show_tabs_in_tab_bar {
++            let mut prev_gid: Option<u64> = None;
++            for g_opt in &tab_groups {
++                let gid = g_opt.as_ref().map(|g| g.id);
++                if let Some(g) = g_opt {
++                    if prev_gid != Some(g.id) {
++                        let count = group_member_counts.get(&g.id).copied().unwrap_or(1);
++                        let chip_text = if g.collapsed {
++                            format!(" {} · {} ", g.name, count)
++                        } else {
++                            format!(" {} ", g.name)
++                        };
++                        let cap_cells = if config.use_fancy_tab_bar { 0 } else { 2 };
++                        total_chip_cells += unicode_column_width(&chip_text, None) + cap_cells;
++                    }
++                }
++                prev_gid = gid;
++            }
++        }
++
+         let tab_titles: Vec<TitleText> = if config.show_tabs_in_tab_bar {
+             tab_info
+                 .iter()
+@@ -487,24 +552,35 @@ impl TabBarState {
+         } else {
+             vec![]
+         };
+-        let titles_len: usize = tab_titles.iter().map(|s| s.len).sum();
+-        let number_of_tabs = tab_titles.len();
+-
+-        let available_cells =
+-            title_width.saturating_sub(number_of_tabs.saturating_sub(1) + new_tab.len());
+-        let tab_width_max = if config.use_fancy_tab_bar || available_cells >= titles_len {
+-            // We can render each title with its full width
+-            usize::MAX
+-        } else {
+-            // We need to clamp the length to balance them out
+-            available_cells / number_of_tabs
+-        }
+-        .min(config.tab_max_width);
++        let visible_tabs: usize = tab_titles
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| !tab_hidden.get(*i).copied().unwrap_or(false))
++            .count();
++        let titles_len: usize = tab_titles
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| !tab_hidden.get(*i).copied().unwrap_or(false))
++            .map(|(_, s)| s.len)
++            .sum();
++
++        let available_cells = title_width
++            .saturating_sub(visible_tabs.saturating_sub(1) + new_tab.len() + total_chip_cells);
++        let tab_width_max =
++            if config.use_fancy_tab_bar || visible_tabs == 0 || available_cells >= titles_len {
++                // We can render each title with its full width
++                usize::MAX
++            } else {
++                // We need to clamp the length to balance them out
++                (available_cells / visible_tabs).max(4)
++            }
++            .min(config.tab_max_width);
+ 
+         let mut line = Line::with_width(0, SEQ_ZERO);
+ 
+         let mut x = 0;
+         let mut items = vec![];
++        let mut group_spans: Vec<TabGroupSpan> = vec![];
+         let mut has_indeterminate_progress = false;
+ 
+         let black_cell = Cell::blank_with_attrs(
+@@ -543,7 +619,61 @@ impl TabBarState {
+             line.append_line(left_status_line, SEQ_ZERO);
+         }
+ 
++        let mut current_group_id: Option<u64> = None;
+         for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
++            let tab_group = tab_groups.get(tab_idx).and_then(|g| g.as_ref());
++            let tab_gid = tab_group.map(|g| g.id);
++
++            // Emit a Chrome-style colored group pill when entering a tab group
++            if let Some(group) = tab_group {
++                if current_group_id != Some(group.id) {
++                    let count = group_member_counts.get(&group.id).copied().unwrap_or(1);
++                    let chip_text = if group.collapsed {
++                        format!(" {} · {} ", group.name, count)
++                    } else {
++                        format!(" {} ", group.name)
++                    };
++                    let cap_cells = if config.use_fancy_tab_bar { 0 } else { 2 };
++                    let chip_width = unicode_column_width(&chip_text, None) + cap_cells;
++                    let chip_hover = is_tab_hover(mouse_x, x, chip_width);
++                    let chip_rgb = if chip_hover {
++                        group.color.hover_rgb()
++                    } else {
++                        group.color.rgb()
++                    };
++                    let chip_line = build_group_chip_line(
++                        &chip_text,
++                        chip_rgb,
++                        *colors.background(),
++                        config.use_fancy_tab_bar,
++                    );
++                    let width = chip_line.len();
++                    let chip_start = x;
++
++                    items.push(TabEntry {
++                        item: TabBarItem::TabGroup { group_id: group.id },
++                        title: chip_line.clone(),
++                        x: chip_start,
++                        width,
++                    });
++                    line.append_line(chip_line, SEQ_ZERO);
++                    x += width;
++
++                    group_spans.push(TabGroupSpan {
++                        group_id: group.id,
++                        start_x: chip_start,
++                        end_x: x,
++                        rgb: group.color.rgb(),
++                        collapsed: group.collapsed,
++                    });
++                }
++            }
++            current_group_id = tab_gid;
++
++            if tab_hidden.get(tab_idx).copied().unwrap_or(false) {
++                continue;
++            }
++
+             let tab_title_len = tab_title.len.min(tab_width_max);
+             let active = tab_idx == active_tab_no;
+             let hover = !active && is_tab_hover(mouse_x, x, tab_title_len);
+@@ -597,6 +727,12 @@ impl TabBarState {
+ 
+             line.append_line(tab_line, SEQ_ZERO);
+             x += width;
++
++            if let (Some(gid), Some(span)) = (tab_gid, group_spans.last_mut()) {
++                if span.group_id == gid {
++                    span.end_x = x;
++                }
++            }
+         }
+ 
+         // New tab button
+@@ -699,6 +835,7 @@ impl TabBarState {
+         Self {
+             line,
+             items,
++            group_spans,
+             next_progress_frame_due: has_indeterminate_progress.then(next_spinner_frame_due),
+         }
+     }
+@@ -824,3 +961,41 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
+     flush_print(&mut print_buffer, &mut cells, &pen);
+     Line::from_cells(cells, SEQ_ZERO)
+ }
++
++fn build_group_chip_line(
++    chip_text: &str,
++    rgb: (u8, u8, u8),
++    bar_bg: SrgbaTuple,
++    use_fancy: bool,
++) -> Line {
++    let chip_color = ColorSpec::TrueColor(SrgbaTuple::from(rgb));
++    let fg_dark = ColorSpec::TrueColor(SrgbaTuple::from((0x11u8, 0x11u8, 0x1bu8)));
++    let outer_bg = ColorSpec::TrueColor(bar_bg);
++
++    let mut body_attrs = CellAttributes::default();
++    body_attrs.set_foreground(fg_dark);
++    body_attrs.set_background(chip_color);
++    body_attrs.set_intensity(Intensity::Bold);
++
++    if use_fancy {
++        return Line::from_text(chip_text, &body_attrs, SEQ_ZERO, None);
++    }
++
++    let mut cap_attrs = CellAttributes::default();
++    cap_attrs.set_foreground(chip_color);
++    cap_attrs.set_background(outer_bg);
++    cap_attrs.set_intensity(Intensity::Bold);
++
++    let mut cells = Vec::new();
++    cells.push(Cell::new_grapheme("\u{e0b6}", cap_attrs.clone(), None));
++    for g in Graphemes::new(chip_text) {
++        let cell = Cell::new_grapheme(g, body_attrs.clone(), None);
++        let width = cell.width();
++        cells.push(cell);
++        for _ in 1..width {
++            cells.push(Cell::blank_with_attrs(body_attrs.clone()));
++        }
++    }
++    cells.push(Cell::new_grapheme("\u{e0b4}", cap_attrs, None));
++    Line::from_cells(cells, SEQ_ZERO)
++}
 diff --git a/wezterm-gui/src/termwindow/mod.rs b/wezterm-gui/src/termwindow/mod.rs
-index 8111e74..adb6b95 100644
+index 8111e74..2809634 100644
 --- a/wezterm-gui/src/termwindow/mod.rs
 +++ b/wezterm-gui/src/termwindow/mod.rs
-@@ -486,6 +486,8 @@ impl TermWindow {
+@@ -83,6 +83,7 @@ pub mod render;
+ pub mod resize;
+ mod selection;
+ pub mod spawn;
++pub mod tab_groups;
+ pub mod webgpu;
+ use crate::spawn::SpawnWhere;
+ use prevcursor::PrevCursorPos;
+@@ -444,6 +445,7 @@ pub struct TermWindow {
+ 
+     ui_items: Vec<UIItem>,
+     dragging: Option<(UIItem, MouseEvent)>,
++    tab_drag: Option<tab_groups::TabDragState>,
+ 
+     modal: RefCell<Option<Rc<dyn Modal>>>,
+ 
+@@ -486,6 +488,8 @@ impl TermWindow {
          let mux = Mux::get();
          match self.config.window_close_confirmation {
              WindowCloseConfirmation::NeverPrompt => {
@@ -2177,7 +2508,7 @@ index 8111e74..adb6b95 100644
                  // Immediately kill the tabs and allow the window to close
                  mux.kill_window(self.mux_window_id);
                  window.close();
-@@ -508,6 +510,7 @@ impl TermWindow {
+@@ -508,6 +512,7 @@ impl TermWindow {
                      .get_window(mux_window_id)
                      .map_or(false, |w| w.can_close_without_prompting());
                  if can_close {
@@ -2185,7 +2516,33 @@ index 8111e74..adb6b95 100644
                      mux.kill_window(self.mux_window_id);
                      window.close();
                      front_end().forget_known_window(window);
-@@ -2803,6 +2806,7 @@ impl TermWindow {
+@@ -537,6 +542,7 @@ impl TermWindow {
+             self.current_mouse_buttons.clear();
+             self.current_mouse_capture = None;
+             self.is_click_to_focus_window = false;
++            self.tab_drag = None;
+ 
+             for state in self.pane_state.borrow_mut().values_mut() {
+                 state.mouse_terminal_coords.take();
+@@ -788,6 +794,7 @@ impl TermWindow {
+             semantic_zones: HashMap::new(),
+             ui_items: vec![],
+             dragging: None,
++            tab_drag: None,
+             last_ui_item: None,
+             is_click_to_focus_window: false,
+             key_table_state: KeyTableState::default(),
+@@ -2194,6 +2201,9 @@ impl TermWindow {
+         };
+ 
+         if tab_idx < max {
++            if let Some(tab) = window.get_tab_at_idx(tab_idx) {
++                tab_groups::expand_group_for_tab(tab.tab_id());
++            }
+             window.remember_and_set_active_tab_idx(tab_idx);
+ 
+             drop(window);
+@@ -2803,6 +2813,7 @@ impl TermWindow {
  
                  match config.window_close_confirmation {
                      WindowCloseConfirmation::NeverPrompt => {
@@ -2193,6 +2550,188 @@ index 8111e74..adb6b95 100644
                          let con = Connection::get().expect("call on gui thread");
                          con.terminate_message_loop();
                      }
+@@ -2835,7 +2846,11 @@ impl TermWindow {
+                 self.do_open_link_at_mouse_cursor(pane);
+             }
+             EmitEvent(name) => {
+-                self.emit_window_event(name, None);
++                if name == "wezterm-glow:tab-group-menu" {
++                    self.show_tab_group_menu_for_active();
++                } else {
++                    self.emit_window_event(name, None);
++                }
+             }
+             CompleteSelectionOrOpenLinkAtMouseCursor(dest) => {
+                 let text = self.selection_text(pane);
+diff --git a/wezterm-gui/src/termwindow/mouseevent.rs b/wezterm-gui/src/termwindow/mouseevent.rs
+index 4bf4ca1..2b492a1 100644
+--- a/wezterm-gui/src/termwindow/mouseevent.rs
++++ b/wezterm-gui/src/termwindow/mouseevent.rs
+@@ -129,6 +129,10 @@ impl super::TermWindow {
+                     // Completed a window drag
+                     return;
+                 }
++                if press == &MousePress::Left && self.finish_tab_drag(context) {
++                    // Completed a tab / tab-group drag or group chip click
++                    return;
++                }
+                 if press == &MousePress::Left && self.dragging.take().is_some() {
+                     // Completed a drag
+                     return;
+@@ -179,6 +183,10 @@ impl super::TermWindow {
+                     return;
+                 }
+ 
++                if self.handle_tab_drag_move(&event, context) {
++                    return;
++                }
++
+                 if let Some((item, start_event)) = self.dragging.take() {
+                     self.drag_ui_item(item, start_event, x, y, event, context);
+                     return;
+@@ -247,7 +255,9 @@ impl super::TermWindow {
+     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
+         self.current_mouse_event = None;
+         self.update_title();
+-        context.set_cursor(Some(CursorIcon::Default));
++        if self.tab_drag.is_none() {
++            context.set_cursor(Some(CursorIcon::Default));
++        }
+         context.invalidate();
+     }
+ 
+@@ -463,6 +473,10 @@ impl super::TermWindow {
+             WMEK::Press(MousePress::Left) => match item {
+                 TabBarItem::Tab { tab_idx, .. } => {
+                     self.activate_tab(tab_idx as isize).ok();
++                    self.begin_tab_drag(tab_idx, &event);
++                }
++                TabBarItem::TabGroup { group_id } => {
++                    self.begin_group_drag(group_id, &event);
+                 }
+                 TabBarItem::NewTabButton { .. } => {
+                     self.do_new_tab_button_click(MousePress::Left);
+@@ -520,11 +534,15 @@ impl super::TermWindow {
+                 TabBarItem::None
+                 | TabBarItem::LeftStatus
+                 | TabBarItem::RightStatus
++                | TabBarItem::TabGroup { .. }
+                 | TabBarItem::WindowButton(_) => {}
+             },
+             WMEK::Press(MousePress::Right) => match item {
+-                TabBarItem::Tab { .. } => {
+-                    self.show_tab_navigator();
++                TabBarItem::Tab { tab_idx, .. } => {
++                    self.show_tab_group_menu_for_tab(tab_idx);
++                }
++                TabBarItem::TabGroup { group_id } => {
++                    self.show_tab_group_menu_for_group(group_id);
+                 }
+                 TabBarItem::NewTabButton { .. } => {
+                     self.do_new_tab_button_click(MousePress::Right);
+@@ -550,6 +568,7 @@ impl super::TermWindow {
+                 }
+                 TabBarItem::WindowButton(_)
+                 | TabBarItem::Tab { .. }
++                | TabBarItem::TabGroup { .. }
+                 | TabBarItem::NewTabButton { .. } => {}
+             },
+             WMEK::VertScrollLines(n) => {
+@@ -560,7 +579,12 @@ impl super::TermWindow {
+             }
+             _ => {}
+         }
+-        context.set_cursor(Some(CursorIcon::Default));
++        let cursor = if matches!(item, TabBarItem::TabGroup { .. }) {
++            CursorIcon::Pointer
++        } else {
++            CursorIcon::Default
++        };
++        context.set_cursor(Some(cursor));
+     }
+ 
+     pub fn mouse_event_above_scroll_thumb(
+diff --git a/wezterm-gui/src/termwindow/render/fancy_tab_bar.rs b/wezterm-gui/src/termwindow/render/fancy_tab_bar.rs
+index 2474e2d..8b82e84 100644
+--- a/wezterm-gui/src/termwindow/render/fancy_tab_bar.rs
++++ b/wezterm-gui/src/termwindow/render/fancy_tab_bar.rs
+@@ -352,6 +352,68 @@ impl crate::TermWindow {
+                                 .into(),
+                         })
+                     }),
++                TabBarItem::TabGroup { group_id } => {
++                    let grp = crate::termwindow::tab_groups::get_group(group_id);
++                    let (r, g, b) = grp
++                        .as_ref()
++                        .map(|grp| grp.color.rgb())
++                        .unwrap_or((0xd4, 0xa8, 0x53));
++                    let (hr, hg, hb) = grp
++                        .as_ref()
++                        .map(|grp| grp.color.hover_rgb())
++                        .unwrap_or((0xec, 0xc0, 0x6b));
++                    let bg = window::color::LinearRgba::with_srgba(r, g, b, 255);
++                    let hbg = window::color::LinearRgba::with_srgba(hr, hg, hb, 255);
++                    let fg = window::color::LinearRgba::with_srgba(0x11, 0x11, 0x1b, 255);
++                    element
++                        .vertical_align(VerticalAlign::Middle)
++                        .item_type(UIItemType::TabBar(item.item.clone()))
++                        .margin(BoxDimension {
++                            left: Dimension::Cells(0.35),
++                            right: Dimension::Cells(0.15),
++                            top: Dimension::Cells(0.2),
++                            bottom: Dimension::Cells(0.15),
++                        })
++                        .padding(BoxDimension {
++                            left: Dimension::Cells(0.45),
++                            right: Dimension::Cells(0.45),
++                            top: Dimension::Cells(0.15),
++                            bottom: Dimension::Cells(0.15),
++                        })
++                        .border(BoxDimension::new(Dimension::Pixels(1.)))
++                        .border_corners(Some(Corners {
++                            top_left: SizedPoly {
++                                width: Dimension::Cells(0.4),
++                                height: Dimension::Cells(0.4),
++                                poly: TOP_LEFT_ROUNDED_CORNER,
++                            },
++                            top_right: SizedPoly {
++                                width: Dimension::Cells(0.4),
++                                height: Dimension::Cells(0.4),
++                                poly: TOP_RIGHT_ROUNDED_CORNER,
++                            },
++                            bottom_left: SizedPoly {
++                                width: Dimension::Cells(0.4),
++                                height: Dimension::Cells(0.4),
++                                poly: BOTTOM_LEFT_ROUNDED_CORNER,
++                            },
++                            bottom_right: SizedPoly {
++                                width: Dimension::Cells(0.4),
++                                height: Dimension::Cells(0.4),
++                                poly: BOTTOM_RIGHT_ROUNDED_CORNER,
++                            },
++                        }))
++                        .colors(ElementColors {
++                            border: BorderColor::new(bg),
++                            bg: bg.into(),
++                            text: fg.into(),
++                        })
++                        .hover_colors(Some(ElementColors {
++                            border: BorderColor::new(hbg),
++                            bg: hbg.into(),
++                            text: fg.into(),
++                        }))
++                }
+                 TabBarItem::WindowButton(button) => window_button_element(
+                     button,
+                     self.window_state.contains(window::WindowState::MAXIMIZED),
+@@ -366,6 +428,7 @@ impl crate::TermWindow {
+             .iter()
+             .map(|item| match item.item {
+                 TabBarItem::NewTabButton | TabBarItem::Tab { .. } => 1.,
++                TabBarItem::TabGroup { .. } => 0.5,
+                 _ => 0.,
+             })
+             .sum();
 diff --git a/wezterm-gui/src/termwindow/render/mod.rs b/wezterm-gui/src/termwindow/render/mod.rs
 index 1cb777d..a94e668 100644
 --- a/wezterm-gui/src/termwindow/render/mod.rs
@@ -2677,5 +3216,1817 @@ index 0000000..b41fe0f
 +        }
 +
 +        Ok(())
++    }
++}
+diff --git a/wezterm-gui/src/termwindow/render/tab_bar.rs b/wezterm-gui/src/termwindow/render/tab_bar.rs
+index 0bf46f4..ad72e4a 100644
+--- a/wezterm-gui/src/termwindow/render/tab_bar.rs
++++ b/wezterm-gui/src/termwindow/render/tab_bar.rs
+@@ -1,4 +1,5 @@
+ use crate::quad::TripleLayerQuadAllocator;
++use crate::tabbar::TabBarItem;
+ use crate::termwindow::render::RenderScreenLineParams;
+ use crate::utilsprites::RenderMetrics;
+ use config::ConfigHandle;
+@@ -103,6 +104,50 @@ impl crate::TermWindow {
+             layers,
+         )?;
+ 
++        // Chrome-style continuous colored underlines for tab groups & golden drag cue
++        let cell_w = self.render_metrics.cell_size.width as f32;
++        let cell_h = self.render_metrics.cell_size.height as f32;
++        let dpi_scale = (self.dimensions.dpi as f32 / 96.0).max(1.0);
++        let underline_h = (2.0 * dpi_scale).round().max(2.0);
++        let inset_x = (3.0 * dpi_scale).min(cell_w * 0.35);
++
++        for span in self.tab_bar.group_spans() {
++            if span.end_x <= span.start_x {
++                continue;
++            }
++            let (r, g, b) = span.rgb;
++            let color = LinearRgba::with_srgba(r, g, b, 240);
++            let x0 = span.start_x as f32 * cell_w + inset_x;
++            let x1 = span.end_x as f32 * cell_w - inset_x;
++            let w = (x1 - x0).max(cell_w * 0.5);
++            let is_dragging_group = self.is_group_being_dragged(span.group_id);
++            let bar_h = if is_dragging_group {
++                (underline_h + dpi_scale).round()
++            } else {
++                underline_h
++            };
++            let y_bottom = (tab_bar_y + cell_h - bar_h).max(tab_bar_y);
++            self.filled_rectangle(layers, 2, euclid::rect(x0, y_bottom, w, bar_h), color)?;
++            if is_dragging_group {
++                self.filled_rectangle(layers, 2, euclid::rect(x0, tab_bar_y, w, underline_h), color)?;
++            }
++        }
++
++        // Subtle-gold indicator on a single tab while actively dragged
++        for entry in self.tab_bar.items() {
++            if let TabBarItem::Tab { tab_idx, .. } = entry.item {
++                if self.is_tab_being_dragged(tab_idx) && entry.width > 0 {
++                    let gold = LinearRgba::with_srgba(0xd4, 0xa8, 0x53, 255);
++                    let x0 = entry.x as f32 * cell_w + inset_x;
++                    let w = (entry.width as f32 * cell_w - inset_x * 2.0).max(cell_w * 0.5);
++                    let drag_h = (2.5 * dpi_scale).round().max(2.0);
++                    let y_bottom = (tab_bar_y + cell_h - drag_h).max(tab_bar_y);
++                    self.filled_rectangle(layers, 2, euclid::rect(x0, y_bottom, w, drag_h), gold)?;
++                    self.filled_rectangle(layers, 2, euclid::rect(x0, tab_bar_y, w, underline_h), gold)?;
++                }
++            }
++        }
++
+         Ok(())
+     }
+ 
+diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
+new file mode 100644
+index 0000000..b653149
+--- /dev/null
++++ b/wezterm-gui/src/termwindow/tab_groups.rs
+@@ -0,0 +1,1745 @@
++use crate::overlay::start_overlay;
++use crate::tabbar::TabBarItem;
++use crate::termwindow::{TermWindow, TermWindowNotif, UIItemType};
++use ::window::{CursorIcon, MouseEvent, Window, WindowOps};
++use mux::domain::Domain;
++use mux::tab::TabId;
++use mux::termwiztermtab::TermWizTerminal;
++use mux::window::WindowId;
++use mux::Mux;
++use parking_lot::Mutex;
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++use std::sync::LazyLock;
++use std::time::{Duration, Instant};
++use termwiz::cell::{AttributeChange, Intensity};
++use termwiz::color::{ColorAttribute, SrgbaTuple};
++use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseButtons};
++use termwiz::surface::{Change, Position};
++use termwiz::terminal::Terminal;
++
++const DRAG_THRESHOLD_PX: isize = 6;
++const MENU_CLICK_DEBOUNCE: Duration = Duration::from_millis(220);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum GroupColor {
++    Gold,
++    Blue,
++    Rose,
++    Green,
++    Mauve,
++    Peach,
++    Teal,
++    Lavender,
++}
++
++impl GroupColor {
++    pub const ALL: &'static [GroupColor] = &[
++        GroupColor::Gold,
++        GroupColor::Blue,
++        GroupColor::Rose,
++        GroupColor::Green,
++        GroupColor::Mauve,
++        GroupColor::Peach,
++        GroupColor::Teal,
++        GroupColor::Lavender,
++    ];
++
++    pub fn rgb(self) -> (u8, u8, u8) {
++        match self {
++            GroupColor::Gold => (0xd4, 0xa8, 0x53),
++            GroupColor::Blue => (0x89, 0xb4, 0xfa),
++            GroupColor::Rose => (0xf3, 0x8b, 0xa8),
++            GroupColor::Green => (0xa6, 0xe3, 0xa1),
++            GroupColor::Mauve => (0xcb, 0xa6, 0xf7),
++            GroupColor::Peach => (0xfa, 0xb3, 0x87),
++            GroupColor::Teal => (0x94, 0xe2, 0xd5),
++            GroupColor::Lavender => (0xb4, 0xbe, 0xfe),
++        }
++    }
++
++    pub fn hover_rgb(self) -> (u8, u8, u8) {
++        let (r, g, b) = self.rgb();
++        (
++            r.saturating_add(24),
++            g.saturating_add(24),
++            b.saturating_add(24),
++        )
++    }
++
++    pub fn label(self) -> &'static str {
++        match self {
++            GroupColor::Gold => "Gold",
++            GroupColor::Blue => "Blue",
++            GroupColor::Rose => "Rose",
++            GroupColor::Green => "Green",
++            GroupColor::Mauve => "Mauve",
++            GroupColor::Peach => "Peach",
++            GroupColor::Teal => "Teal",
++            GroupColor::Lavender => "Lavender",
++        }
++    }
++
++    pub fn for_index(idx: usize) -> Self {
++        Self::ALL[idx % Self::ALL.len()]
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct TabGroup {
++    pub id: u64,
++    pub name: String,
++    pub color: GroupColor,
++    pub collapsed: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct SavedTabGroup {
++    pub id: u64,
++    pub name: String,
++    pub color: GroupColor,
++    #[serde(default)]
++    pub collapsed: bool,
++}
++
++#[derive(Clone, Debug)]
++pub enum TabDragState {
++    Tab {
++        tab_id: TabId,
++        start_x: isize,
++        moved: bool,
++        pinned_count: usize,
++    },
++    Group {
++        group_id: u64,
++        start_x: isize,
++        moved: bool,
++        pinned_count: usize,
++    },
++}
++
++#[derive(Default)]
++struct TabGroupStore {
++    next_id: u64,
++    groups: HashMap<u64, TabGroup>,
++    tab_to_group: HashMap<TabId, u64>,
++}
++
++impl TabGroupStore {
++    fn alloc_id(&mut self) -> u64 {
++        self.next_id += 1;
++        self.next_id
++    }
++
++    fn prune_empty_groups(&mut self) {
++        let mut counts: HashMap<u64, usize> = HashMap::new();
++        for &gid in self.tab_to_group.values() {
++            *counts.entry(gid).or_insert(0) += 1;
++        }
++        self.groups
++            .retain(|gid, _| counts.get(gid).copied().unwrap_or(0) > 0);
++    }
++}
++
++static STORE: LazyLock<Mutex<TabGroupStore>> =
++    LazyLock::new(|| Mutex::new(TabGroupStore::default()));
++
++pub fn group_for_tab(tab_id: TabId) -> Option<TabGroup> {
++    let store = STORE.lock();
++    let gid = *store.tab_to_group.get(&tab_id)?;
++    store.groups.get(&gid).cloned()
++}
++
++pub fn get_group(group_id: u64) -> Option<TabGroup> {
++    STORE.lock().groups.get(&group_id).cloned()
++}
++
++pub fn saved_group_for_tab(tab_id: TabId) -> Option<SavedTabGroup> {
++    let g = group_for_tab(tab_id)?;
++    Some(SavedTabGroup {
++        id: g.id,
++        name: g.name,
++        color: g.color,
++        collapsed: g.collapsed,
++    })
++}
++
++pub fn restore_window_groups(entries: &[(TabId, Option<SavedTabGroup>)]) {
++    let mut store = STORE.lock();
++    let mut saved_to_runtime: HashMap<u64, u64> = HashMap::new();
++    for (tab_id, saved_opt) in entries {
++        if let Some(saved) = saved_opt {
++            let gid = if let Some(&existing) = saved_to_runtime.get(&saved.id) {
++                existing
++            } else {
++                let new_id = store.alloc_id();
++                store.groups.insert(
++                    new_id,
++                    TabGroup {
++                        id: new_id,
++                        name: if saved.name.trim().is_empty() {
++                            format!("Group {new_id}")
++                        } else {
++                            saved.name.clone()
++                        },
++                        color: saved.color,
++                        collapsed: saved.collapsed,
++                    },
++                );
++                saved_to_runtime.insert(saved.id, new_id);
++                new_id
++            };
++            store.tab_to_group.insert(*tab_id, gid);
++        }
++    }
++}
++
++pub fn prune_tabs_for_window(live_tab_ids: &[TabId]) {
++    let Some(mux) = Mux::try_get() else {
++        return;
++    };
++    let mut all_live = std::collections::HashSet::new();
++    for &tid in live_tab_ids {
++        all_live.insert(tid);
++    }
++    for wid in mux.iter_windows() {
++        if let Some(win) = mux.get_window(wid) {
++            for t in win.iter_tabs() {
++                all_live.insert(t.tab_id());
++            }
++        }
++    }
++    if all_live.is_empty() {
++        return;
++    }
++    let mut store = STORE.lock();
++    let before = store.tab_to_group.len();
++    store.tab_to_group.retain(|tid, _| all_live.contains(tid));
++    if store.tab_to_group.len() != before {
++        store.prune_empty_groups();
++    }
++}
++
++/// Returns the distinct groups present in this window, in left-to-right tab order.
++pub fn groups_in_window(window_id: WindowId) -> Vec<TabGroup> {
++    let mux = Mux::get();
++    let tab_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return vec![],
++    };
++    let store = STORE.lock();
++    let mut seen = std::collections::HashSet::new();
++    let mut out = Vec::new();
++    for tid in tab_ids {
++        if let Some(&gid) = store.tab_to_group.get(&tid) {
++            if seen.insert(gid) {
++                if let Some(g) = store.groups.get(&gid) {
++                    out.push(g.clone());
++                }
++            }
++        }
++    }
++    out
++}
++
++/// Returns the contiguous (start_idx, end_idx_inclusive) tab index span of `group_id` in `tab_ids`.
++pub fn group_span_in_ids(tab_ids: &[TabId], group_id: u64) -> Option<(usize, usize)> {
++    let store = STORE.lock();
++    let mut first = None;
++    let mut last = None;
++    for (idx, tid) in tab_ids.iter().enumerate() {
++        if store.tab_to_group.get(tid).copied() == Some(group_id) {
++            if first.is_none() {
++                first = Some(idx);
++            }
++            last = Some(idx);
++        }
++    }
++    first.zip(last)
++}
++
++/// Query wezterm-pin-tab's `wezterm.GLOBAL.pin_tab.ids` to respect the leftmost pinned zone.
++pub fn pinned_count_for_tabs(tab_ids: &[TabId]) -> usize {
++    if tab_ids.is_empty() {
++        return 0;
++    }
++    let res = config::run_immediate_with_lua_config(|lua| {
++        let Some(lua) = lua else {
++            return Ok(0usize);
++        };
++        let globals = lua.globals();
++        let Ok(wezterm_tbl) = globals.get::<mlua::Table>("wezterm") else {
++            return Ok(0usize);
++        };
++        let Ok(global_val) = wezterm_tbl.get::<mlua::Value>("GLOBAL") else {
++            return Ok(0usize);
++        };
++        let check_fn: mlua::Function = lua
++            .load(
++                r#"
++                return function(g, ids)
++                    local ok, pt = pcall(function() return g.pin_tab end)
++                    if not ok or pt == nil then return 0 end
++                    local ok2, map = pcall(function() return pt.ids end)
++                    if not ok2 or map == nil then return 0 end
++                    local count = 0
++                    for _, tid in ipairs(ids) do
++                        local ok3, v = pcall(function() return map[tostring(tid)] end)
++                        if ok3 and v == true then
++                            count = count + 1
++                        else
++                            break
++                        end
++                    end
++                    return count
++                end
++                "#,
++            )
++            .eval()?;
++        let id_seq = lua.create_sequence_from(tab_ids.iter().copied())?;
++        let count: usize = check_fn.call((global_val, id_seq))?;
++        Ok(count)
++    });
++    res.unwrap_or(0)
++}
++
++pub fn create_group_for_tab(
++    window_id: WindowId,
++    tab_id: TabId,
++    name: String,
++    color: Option<GroupColor>,
++) -> Option<u64> {
++    let mux = Mux::get();
++    let tab_ids: Vec<TabId> = mux
++        .get_window(window_id)?
++        .iter_tabs()
++        .map(|t| t.tab_id())
++        .collect();
++    let pinned = pinned_count_for_tabs(&tab_ids);
++    let idx = tab_ids.iter().position(|&id| id == tab_id)?;
++    if idx < pinned {
++        // Keep pinned tabs in their leftmost pinned zone
++        return None;
++    }
++
++    let mut store = STORE.lock();
++    let gid = store.alloc_id();
++    let picked_color =
++        color.unwrap_or_else(|| GroupColor::for_index((gid as usize).saturating_sub(1)));
++    let trimmed = name.trim();
++    let label = if trimmed.is_empty() {
++        format!("Group {gid}")
++    } else {
++        trimmed.chars().take(28).collect()
++    };
++    store.groups.insert(
++        gid,
++        TabGroup {
++            id: gid,
++            name: label,
++            color: picked_color,
++            collapsed: false,
++        },
++    );
++    store.tab_to_group.insert(tab_id, gid);
++    store.prune_empty_groups();
++    Some(gid)
++}
++
++pub fn rename_group(group_id: u64, new_name: String) {
++    let trimmed = new_name.trim();
++    if trimmed.is_empty() {
++        return;
++    }
++    let mut store = STORE.lock();
++    if let Some(g) = store.groups.get_mut(&group_id) {
++        g.name = trimmed.chars().take(28).collect();
++    }
++}
++
++pub fn recolor_group(group_id: u64, color: GroupColor) {
++    let mut store = STORE.lock();
++    if let Some(g) = store.groups.get_mut(&group_id) {
++        g.color = color;
++    }
++}
++
++pub fn expand_group_for_tab(tab_id: TabId) {
++    let mut store = STORE.lock();
++    if let Some(&gid) = store.tab_to_group.get(&tab_id) {
++        if let Some(g) = store.groups.get_mut(&gid) {
++            g.collapsed = false;
++        }
++    }
++}
++
++pub fn toggle_collapse(window_id: WindowId, group_id: u64) {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let active_idx = win.get_active_tab_idx();
++
++    let (will_collapse, member_indices): (bool, Vec<usize>) = {
++        let mut store = STORE.lock();
++        let Some(g) = store.groups.get_mut(&group_id) else {
++            return;
++        };
++        let members: Vec<usize> = tab_ids
++            .iter()
++            .enumerate()
++            .filter_map(|(i, tid)| {
++                (store.tab_to_group.get(tid).copied() == Some(group_id)).then_some(i)
++            })
++            .collect();
++        if members.is_empty() {
++            return;
++        }
++        // Keep expanded if every tab in the window belongs to this group
++        if !g.collapsed && members.len() >= tab_ids.len() {
++            return;
++        }
++        g.collapsed = !g.collapsed;
++        (g.collapsed, members)
++    };
++
++    if will_collapse && member_indices.contains(&active_idx) {
++        let right_outside = (0..tab_ids.len())
++            .skip(active_idx + 1)
++            .find(|i| !member_indices.contains(i));
++        let left_outside = (0..active_idx).rev().find(|i| !member_indices.contains(i));
++        if let Some(next_idx) = right_outside.or(left_outside) {
++            win.remember_and_set_active_tab_idx(next_idx);
++        }
++    }
++}
++
++pub fn ungroup_all(group_id: u64) {
++    let mut store = STORE.lock();
++    store.tab_to_group.retain(|_, gid| *gid != group_id);
++    store.groups.remove(&group_id);
++}
++
++pub fn add_tab_to_group(window_id: WindowId, tab_id: TabId, group_id: u64) {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let pinned = pinned_count_for_tabs(&tab_ids);
++    let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
++        return;
++    };
++    if cur_idx < pinned {
++        return;
++    }
++
++    let active_tab_id = win.get_active_tab().map(|t| t.tab_id());
++
++    let group_end = {
++        let mut store = STORE.lock();
++        if !store.groups.contains_key(&group_id) {
++            return;
++        }
++        if let Some(g) = store.groups.get_mut(&group_id) {
++            g.collapsed = false;
++        }
++        let end = tab_ids
++            .iter()
++            .enumerate()
++            .filter_map(|(i, tid)| {
++                (*tid != tab_id && store.tab_to_group.get(tid).copied() == Some(group_id))
++                    .then_some(i)
++            })
++            .max();
++        store.tab_to_group.insert(tab_id, group_id);
++        store.prune_empty_groups();
++        end
++    };
++
++    if let Some(end_idx) = group_end {
++        let target_idx = if cur_idx < end_idx {
++            end_idx
++        } else {
++            (end_idx + 1).min(win.count_tabs().saturating_sub(1))
++        };
++        if cur_idx != target_idx {
++            let tab = win.remove_tab_idx(cur_idx);
++            win.insert_tab_at_idx(target_idx, &tab);
++        }
++    }
++
++    if let Some(act_id) = active_tab_id {
++        if let Some(new_act) = win.get_tab_idx_for_id(act_id) {
++            win.set_active_tab_idx_without_saving(new_act);
++        }
++    }
++}
++
++pub fn remove_tab_from_group(window_id: WindowId, tab_id: TabId) {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
++        return;
++    };
++    let active_tab_id = win.get_active_tab().map(|t| t.tab_id());
++
++    let move_after_idx = {
++        let mut store = STORE.lock();
++        let Some(old_gid) = store.tab_to_group.remove(&tab_id) else {
++            return;
++        };
++        let remaining_indices: Vec<usize> = tab_ids
++            .iter()
++            .enumerate()
++            .filter_map(|(i, tid)| {
++                (store.tab_to_group.get(tid).copied() == Some(old_gid)).then_some(i)
++            })
++            .collect();
++        store.prune_empty_groups();
++        if let (Some(&min_i), Some(&max_i)) = (remaining_indices.first(), remaining_indices.last())
++        {
++            if cur_idx > min_i && cur_idx < max_i {
++                Some(max_i)
++            } else {
++                None
++            }
++        } else {
++            None
++        }
++    };
++
++    if let Some(target_idx) = move_after_idx {
++        let tab = win.remove_tab_idx(cur_idx);
++        win.insert_tab_at_idx(target_idx, &tab);
++    }
++    if let Some(act_id) = active_tab_id {
++        if let Some(new_act) = win.get_tab_idx_for_id(act_id) {
++            win.set_active_tab_idx_without_saving(new_act);
++        }
++    }
++}
++
++/// Pure helper computing a contiguous block reorder for unit testing and `MuxWindow` moves.
++pub fn reorder_block_indices(
++    len: usize,
++    block_start: usize,
++    block_end_inclusive: usize,
++    insert_before: usize,
++) -> Option<Vec<usize>> {
++    if len == 0 || block_start > block_end_inclusive || block_end_inclusive >= len {
++        return None;
++    }
++    let block_len = block_end_inclusive - block_start + 1;
++    let clamped_insert = insert_before.min(len);
++    if clamped_insert >= block_start && clamped_insert <= block_end_inclusive + 1 {
++        return None;
++    }
++    let mut order: Vec<usize> = (0..len).collect();
++    let block: Vec<usize> = order.drain(block_start..=block_end_inclusive).collect();
++    let dest = if clamped_insert > block_end_inclusive {
++        clamped_insert - block_len
++    } else {
++        clamped_insert
++    };
++    for (offset, item) in block.into_iter().enumerate() {
++        order.insert(dest + offset, item);
++    }
++    Some(order)
++}
++
++/// Atomically moves an entire contiguous tab group so it sits starting before `insert_before_idx`.
++pub fn move_group_block(window_id: WindowId, group_id: u64, insert_before_idx: usize) -> bool {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return false;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let total = tab_ids.len();
++    if total <= 1 {
++        return false;
++    }
++    let pinned = pinned_count_for_tabs(&tab_ids);
++    let Some((g_start, g_end)) = group_span_in_ids(&tab_ids, group_id) else {
++        return false;
++    };
++    let clamped_insert = insert_before_idx.max(pinned).min(total);
++    let Some(new_order) = reorder_block_indices(total, g_start, g_end, clamped_insert) else {
++        return false;
++    };
++
++    let active_tab_id = win.get_active_tab().map(|t| t.tab_id());
++    let tabs: Vec<_> = (0..total).map(|_| win.remove_tab_idx(0)).collect();
++    for (dst, old_idx) in new_order.into_iter().enumerate() {
++        win.insert_tab_at_idx(dst, &tabs[old_idx]);
++    }
++    if let Some(act_id) = active_tab_id {
++        if let Some(new_act) = win.get_tab_idx_for_id(act_id) {
++            win.set_active_tab_idx_without_saving(new_act);
++        }
++    }
++    true
++}
++
++/// Moves a single tab to `target_idx` and sets its group membership cleanly.
++pub fn move_single_tab_with_group(
++    window_id: WindowId,
++    tab_id: TabId,
++    target_idx: usize,
++    new_group: Option<u64>,
++) -> bool {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return false;
++    };
++    let total = win.count_tabs();
++    if total == 0 || target_idx >= total {
++        return false;
++    }
++    let Some(cur_idx) = win.get_tab_idx_for_id(tab_id) else {
++        return false;
++    };
++    let cur_group = group_for_tab(tab_id).map(|g| g.id);
++    if cur_idx == target_idx && cur_group == new_group {
++        return false;
++    }
++
++    if cur_idx != target_idx {
++        let tab = win.remove_tab_idx(cur_idx);
++        win.insert_tab_at_idx(target_idx, &tab);
++    }
++    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
++        win.set_active_tab_idx_without_saving(new_idx);
++    }
++    drop(win);
++
++    if cur_group != new_group {
++        let mut store = STORE.lock();
++        match new_group {
++            Some(gid) if store.groups.contains_key(&gid) => {
++                store.tab_to_group.insert(tab_id, gid);
++            }
++            _ => {
++                store.tab_to_group.remove(&tab_id);
++            }
++        }
++        store.prune_empty_groups();
++    }
++    true
++}
++
++fn move_group_step(window_id: WindowId, group_id: u64, dir: isize) -> bool {
++    let mux = Mux::get();
++    let tab_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return false,
++    };
++    let pinned = pinned_count_for_tabs(&tab_ids);
++    let Some((g_start, g_end)) = group_span_in_ids(&tab_ids, group_id) else {
++        return false;
++    };
++    if dir < 0 {
++        if g_start <= pinned {
++            return false;
++        }
++        let neighbor_idx = g_start - 1;
++        let insert_before = match group_for_tab(tab_ids[neighbor_idx]) {
++            Some(other) => group_span_in_ids(&tab_ids, other.id)
++                .map(|(s, _)| s)
++                .unwrap_or(neighbor_idx),
++            None => neighbor_idx,
++        };
++        move_group_block(window_id, group_id, insert_before)
++    } else {
++        if g_end + 1 >= tab_ids.len() {
++            return false;
++        }
++        let neighbor_idx = g_end + 1;
++        let insert_before = match group_for_tab(tab_ids[neighbor_idx]) {
++            Some(other) => group_span_in_ids(&tab_ids, other.id)
++                .map(|(_, e)| e + 1)
++                .unwrap_or(neighbor_idx + 1),
++            None => neighbor_idx + 1,
++        };
++        move_group_block(window_id, group_id, insert_before)
++    }
++}
++
++#[derive(Clone, Debug)]
++struct VisualUnit {
++    is_group: bool,
++    group_id: Option<u64>,
++    tab_start: usize,
++    tab_end: usize,
++    px_start: isize,
++    px_end: isize,
++}
++
++impl VisualUnit {
++    fn midpoint(&self) -> isize {
++        (self.px_start + self.px_end) / 2
++    }
++}
++
++impl TermWindow {
++    fn refresh_tab_bar_after_drag(&mut self, context: &dyn WindowOps) {
++        self.update_title();
++        // Rebuild tab-bar UI items immediately so rapid consecutive mouse-move
++        // events use fresh pixel coordinates rather than waiting for the next paint.
++        self.ui_items
++            .retain(|u| !matches!(u.item_type, UIItemType::TabBar(_)));
++        if self.config.use_fancy_tab_bar {
++            let palette = self.palette().clone();
++            if let Ok(tab_bar) = self.build_fancy_tab_bar(&palette) {
++                self.ui_items.append(&mut tab_bar.ui_items());
++                self.fancy_tab_bar.replace(tab_bar);
++            }
++        } else {
++            let border = self.get_os_border();
++            let tab_bar_height = self.tab_bar_pixel_height().unwrap_or(0.);
++            let tab_bar_y = if self.config.tab_bar_at_bottom {
++                ((self.dimensions.pixel_height as f32)
++                    - (tab_bar_height + border.bottom.get() as f32))
++                    .max(0.)
++            } else {
++                border.top.get() as f32
++            };
++            self.ui_items.append(&mut self.tab_bar.compute_ui_items(
++                tab_bar_y as usize,
++                self.render_metrics.cell_size.height as usize,
++                self.render_metrics.cell_size.width as usize,
++            ));
++        }
++        context.invalidate();
++    }
++
++    pub fn is_tab_being_dragged(&self, tab_idx: usize) -> bool {
++        let Some(TabDragState::Tab {
++            tab_id,
++            moved: true,
++            ..
++        }) = self.tab_drag
++        else {
++            return false;
++        };
++        let mux = Mux::get();
++        mux.get_window(self.mux_window_id)
++            .and_then(|w| w.get_tab_at_idx(tab_idx).map(|t| t.tab_id() == tab_id))
++            .unwrap_or(false)
++    }
++
++    pub fn is_group_being_dragged(&self, group_id: u64) -> bool {
++        matches!(
++            self.tab_drag,
++            Some(TabDragState::Group {
++                group_id: gid,
++                moved: true,
++                ..
++            }) if gid == group_id
++        )
++    }
++
++    pub fn begin_tab_drag(&mut self, tab_idx: usize, event: &MouseEvent) {
++        let mux = Mux::get();
++        let (tab_id, pinned_count) = match mux.get_window(self.mux_window_id) {
++            Some(w) => {
++                let ids: Vec<TabId> = w.iter_tabs().map(|t| t.tab_id()).collect();
++                let tid = ids.get(tab_idx).copied();
++                let pinned = pinned_count_for_tabs(&ids);
++                (tid, pinned)
++            }
++            None => (None, 0),
++        };
++        if let Some(tab_id) = tab_id {
++            self.tab_drag = Some(TabDragState::Tab {
++                tab_id,
++                start_x: event.coords.x,
++                moved: false,
++                pinned_count,
++            });
++        }
++    }
++
++    pub fn begin_group_drag(&mut self, group_id: u64, event: &MouseEvent) {
++        let mux = Mux::get();
++        let pinned_count = match mux.get_window(self.mux_window_id) {
++            Some(w) => {
++                let ids: Vec<TabId> = w.iter_tabs().map(|t| t.tab_id()).collect();
++                pinned_count_for_tabs(&ids)
++            }
++            None => 0,
++        };
++        self.tab_drag = Some(TabDragState::Group {
++            group_id,
++            start_x: event.coords.x,
++            moved: false,
++            pinned_count,
++        });
++    }
++
++    pub fn handle_tab_drag_move(&mut self, event: &MouseEvent, context: &dyn WindowOps) -> bool {
++        let Some(state) = self.tab_drag.clone() else {
++            return false;
++        };
++        let mx = event.coords.x;
++        match state {
++            TabDragState::Tab {
++                tab_id,
++                start_x,
++                moved,
++                pinned_count,
++            } => {
++                if !moved {
++                    if (mx - start_x).abs() < DRAG_THRESHOLD_PX {
++                        return true;
++                    }
++                    self.tab_drag = Some(TabDragState::Tab {
++                        tab_id,
++                        start_x,
++                        moved: true,
++                        pinned_count,
++                    });
++                }
++                context.set_cursor(Some(CursorIcon::Grabbing));
++                if self.step_single_tab_drag(tab_id, mx, pinned_count) {
++                    self.refresh_tab_bar_after_drag(context);
++                } else {
++                    context.invalidate();
++                }
++                true
++            }
++            TabDragState::Group {
++                group_id,
++                start_x,
++                moved,
++                pinned_count,
++            } => {
++                if !moved {
++                    if (mx - start_x).abs() < DRAG_THRESHOLD_PX {
++                        return true;
++                    }
++                    self.tab_drag = Some(TabDragState::Group {
++                        group_id,
++                        start_x,
++                        moved: true,
++                        pinned_count,
++                    });
++                }
++                context.set_cursor(Some(CursorIcon::Grabbing));
++                if self.step_group_drag(group_id, mx, pinned_count) {
++                    self.refresh_tab_bar_after_drag(context);
++                } else {
++                    context.invalidate();
++                }
++                true
++            }
++        }
++    }
++
++    pub fn finish_tab_drag(&mut self, context: &dyn WindowOps) -> bool {
++        let Some(state) = self.tab_drag.take() else {
++            return false;
++        };
++        context.set_cursor(Some(CursorIcon::Default));
++        match state {
++            TabDragState::Group {
++                group_id,
++                moved: false,
++                ..
++            } => {
++                // Click without drag on a group chip toggles collapse/expand
++                toggle_collapse(self.mux_window_id, group_id);
++                self.update_title();
++                context.invalidate();
++            }
++            _ => {
++                self.update_title();
++                context.invalidate();
++            }
++        }
++        true
++    }
++
++    fn tab_bar_visual_items(&self) -> Vec<(TabBarItem, isize, isize)> {
++        let mut items: Vec<(TabBarItem, isize, isize)> = self
++            .ui_items
++            .iter()
++            .filter_map(|u| match u.item_type {
++                UIItemType::TabBar(
++                    item @ (TabBarItem::Tab { .. } | TabBarItem::TabGroup { .. }),
++                ) => Some((item, u.x as isize, (u.x + u.width) as isize)),
++                _ => None,
++            })
++            .collect();
++        items.sort_by_key(|(_, x0, _)| *x0);
++        items
++    }
++
++    fn step_single_tab_drag(&mut self, tab_id: TabId, mx: isize, pinned: usize) -> bool {
++        let mux = Mux::get();
++        let tab_ids: Vec<TabId> = match mux.get_window(self.mux_window_id) {
++            Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++            None => return false,
++        };
++        let total = tab_ids.len();
++        if total == 0 {
++            return false;
++        }
++        let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
++            return false;
++        };
++        let pinned = pinned.min(total);
++        let is_pinned = cur_idx < pinned;
++        let visuals = self.tab_bar_visual_items();
++
++        let Some(cur_vis_pos) = visuals.iter().position(
++            |(item, _, _)| matches!(item, TabBarItem::Tab { tab_idx, .. } if *tab_idx == cur_idx),
++        ) else {
++            return false;
++        };
++        let (_, cur_x0, cur_x1) = visuals[cur_vis_pos];
++
++        if is_pinned {
++            // Constrain pinned tab drags strictly inside [0..pinned)
++            if cur_vis_pos > 0 {
++                if let (
++                    TabBarItem::Tab {
++                        tab_idx: left_idx, ..
++                    },
++                    lx0,
++                    lx1,
++                ) = visuals[cur_vis_pos - 1]
++                {
++                    if left_idx < pinned && mx < (lx0 + lx1) / 2 {
++                        return move_single_tab_with_group(
++                            self.mux_window_id,
++                            tab_id,
++                            left_idx,
++                            None,
++                        );
++                    }
++                }
++            }
++            if cur_vis_pos + 1 < visuals.len() {
++                if let (
++                    TabBarItem::Tab {
++                        tab_idx: right_idx, ..
++                    },
++                    rx0,
++                    rx1,
++                ) = visuals[cur_vis_pos + 1]
++                {
++                    if right_idx < pinned && mx > (rx0 + rx1) / 2 {
++                        return move_single_tab_with_group(
++                            self.mux_window_id,
++                            tab_id,
++                            right_idx,
++                            None,
++                        );
++                    }
++                }
++            }
++            return false;
++        }
++
++        // Unpinned tab drag with Chrome-style group enter/exit/reorder
++        let cur_group = group_for_tab(tab_id).map(|g| g.id);
++
++        // Moving LEFT
++        if mx < cur_x0 && cur_vis_pos > 0 {
++            match visuals[cur_vis_pos - 1] {
++                (TabBarItem::TabGroup { group_id: left_gid }, lx0, lx1) => {
++                    if mx < (lx0 + lx1) / 2 {
++                        if cur_group == Some(left_gid) {
++                            // Dragged left past our own group chip -> exit group to the left
++                            return move_single_tab_with_group(
++                                self.mux_window_id,
++                                tab_id,
++                                cur_idx,
++                                None,
++                            );
++                        } else if let Some((g_start, _)) = group_span_in_ids(&tab_ids, left_gid) {
++                            // Dragged left over a collapsed group chip -> hop cleanly before it
++                            let target = g_start.max(pinned);
++                            return move_single_tab_with_group(
++                                self.mux_window_id,
++                                tab_id,
++                                target,
++                                None,
++                            );
++                        }
++                    }
++                }
++                (
++                    TabBarItem::Tab {
++                        tab_idx: left_idx, ..
++                    },
++                    lx0,
++                    lx1,
++                ) => {
++                    if left_idx >= pinned && mx < (lx0 + lx1) / 2 {
++                        let left_group = group_for_tab(tab_ids[left_idx]).map(|g| g.id);
++                        return move_single_tab_with_group(
++                            self.mux_window_id,
++                            tab_id,
++                            left_idx,
++                            left_group,
++                        );
++                    }
++                }
++                _ => {}
++            }
++        }
++
++        // Moving RIGHT
++        if mx > cur_x1 {
++            if cur_vis_pos + 1 < visuals.len() {
++                match visuals[cur_vis_pos + 1] {
++                    (
++                        TabBarItem::TabGroup {
++                            group_id: right_gid,
++                        },
++                        rx0,
++                        rx1,
++                    ) => {
++                        if mx > (rx0 + rx1) / 2 {
++                            let is_collapsed =
++                                get_group(right_gid).map(|g| g.collapsed).unwrap_or(false);
++                            if is_collapsed {
++                                // Hop cleanly past collapsed group
++                                if let Some((_, g_end)) = group_span_in_ids(&tab_ids, right_gid) {
++                                    return move_single_tab_with_group(
++                                        self.mux_window_id,
++                                        tab_id,
++                                        g_end,
++                                        None,
++                                    );
++                                }
++                            } else if cur_group.is_some() {
++                                // First exit current group into the gap before next group
++                                return move_single_tab_with_group(
++                                    self.mux_window_id,
++                                    tab_id,
++                                    cur_idx,
++                                    None,
++                                );
++                            } else {
++                                // Enter expanded group on the right at its first slot
++                                return move_single_tab_with_group(
++                                    self.mux_window_id,
++                                    tab_id,
++                                    cur_idx,
++                                    Some(right_gid),
++                                );
++                            }
++                        }
++                    }
++                    (
++                        TabBarItem::Tab {
++                            tab_idx: right_idx, ..
++                        },
++                        rx0,
++                        rx1,
++                    ) => {
++                        if right_idx >= pinned && mx > (rx0 + rx1) / 2 {
++                            let right_group = group_for_tab(tab_ids[right_idx]).map(|g| g.id);
++                            return move_single_tab_with_group(
++                                self.mux_window_id,
++                                tab_id,
++                                right_idx,
++                                right_group,
++                            );
++                        }
++                    }
++                    _ => {}
++                }
++            } else if cur_group.is_some() && mx > cur_x1 + 14 {
++                // Dragged past the right end of the last tab in the window -> exit group
++                return move_single_tab_with_group(self.mux_window_id, tab_id, cur_idx, None);
++            }
++        }
++
++        false
++    }
++
++    fn step_group_drag(&mut self, group_id: u64, mx: isize, pinned: usize) -> bool {
++        let mux = Mux::get();
++        let tab_ids: Vec<TabId> = match mux.get_window(self.mux_window_id) {
++            Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++            None => return false,
++        };
++        let pinned = pinned.min(tab_ids.len());
++        let visuals = self.tab_bar_visual_items();
++
++        // Build contiguous top-level visual units in the unpinned zone
++        let mut units: Vec<VisualUnit> = Vec::new();
++        for (item, x0, x1) in visuals {
++            match item {
++                TabBarItem::TabGroup { group_id: gid } => {
++                    if let Some((s, e)) = group_span_in_ids(&tab_ids, gid) {
++                        if s >= pinned {
++                            units.push(VisualUnit {
++                                is_group: true,
++                                group_id: Some(gid),
++                                tab_start: s,
++                                tab_end: e,
++                                px_start: x0,
++                                px_end: x1,
++                            });
++                        }
++                    }
++                }
++                TabBarItem::Tab { tab_idx, .. } => {
++                    if tab_idx < pinned || tab_idx >= tab_ids.len() {
++                        continue;
++                    }
++                    if let Some(g) = group_for_tab(tab_ids[tab_idx]) {
++                        if let Some(last) = units.last_mut() {
++                            if last.is_group && last.group_id == Some(g.id) {
++                                last.px_end = last.px_end.max(x1);
++                                continue;
++                            }
++                        }
++                    } else {
++                        units.push(VisualUnit {
++                            is_group: false,
++                            group_id: None,
++                            tab_start: tab_idx,
++                            tab_end: tab_idx,
++                            px_start: x0,
++                            px_end: x1,
++                        });
++                    }
++                }
++                _ => {}
++            }
++        }
++
++        let Some(my_pos) = units.iter().position(|u| u.group_id == Some(group_id)) else {
++            return false;
++        };
++        let my_unit = &units[my_pos];
++
++        if mx < my_unit.px_start && my_pos > 0 {
++            let left = &units[my_pos - 1];
++            if mx < left.midpoint() {
++                return move_group_block(self.mux_window_id, group_id, left.tab_start);
++            }
++        }
++        if mx > my_unit.px_end && my_pos + 1 < units.len() {
++            let right = &units[my_pos + 1];
++            if mx > right.midpoint() {
++                return move_group_block(self.mux_window_id, group_id, right.tab_end + 1);
++            }
++        }
++        false
++    }
++
++    pub fn show_tab_group_menu_for_active(&mut self) {
++        let mux = Mux::get();
++        let active_idx = match mux.get_window(self.mux_window_id) {
++            Some(w) => w.get_active_tab_idx(),
++            None => return,
++        };
++        self.show_tab_group_menu_for_tab(active_idx);
++    }
++
++    pub fn show_tab_group_menu_for_tab(&mut self, tab_idx: usize) {
++        let mux = Mux::get();
++        let (target_tab_id, is_pinned, active_tab) = {
++            let Some(win) = mux.get_window(self.mux_window_id) else {
++                return;
++            };
++            let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++            let pinned = pinned_count_for_tabs(&tab_ids);
++            let Some(&tid) = tab_ids.get(tab_idx) else {
++                return;
++            };
++            let Some(active) = win.get_active_tab().cloned() else {
++                return;
++            };
++            (tid, tab_idx < pinned, active)
++        };
++
++        let existing_groups = groups_in_window(self.mux_window_id);
++        let current_group = group_for_tab(target_tab_id);
++        let mut entries: Vec<(MenuAction, String, Option<(u8, u8, u8)>)> = Vec::new();
++
++        if let Some(ref g) = current_group {
++            let toggle_label = if g.collapsed {
++                format!("Expand group \"{}\"", g.name)
++            } else {
++                format!("Collapse group \"{}\"", g.name)
++            };
++            entries.push((
++                MenuAction::ToggleCollapse(g.id),
++                toggle_label,
++                Some(g.color.rgb()),
++            ));
++            entries.push((
++                MenuAction::RenameGroup(g.id, g.name.clone()),
++                format!("Rename group \"{}\"...", g.name),
++                None,
++            ));
++            entries.push((
++                MenuAction::PickColor(g.id),
++                format!("Change color of \"{}\"...", g.name),
++                Some(g.color.rgb()),
++            ));
++            entries.push((
++                MenuAction::NewTabInGroup(g.id),
++                format!("New tab in \"{}\"", g.name),
++                None,
++            ));
++            entries.push((
++                MenuAction::MoveGroup(g.id, -1),
++                format!("Move group \"{}\" left", g.name),
++                None,
++            ));
++            entries.push((
++                MenuAction::MoveGroup(g.id, 1),
++                format!("Move group \"{}\" right", g.name),
++                None,
++            ));
++            entries.push((
++                MenuAction::RemoveTab(target_tab_id),
++                "Remove this tab from group".to_string(),
++                None,
++            ));
++            entries.push((
++                MenuAction::UngroupAll(g.id),
++                format!("Ungroup all tabs in \"{}\"", g.name),
++                None,
++            ));
++        } else if !is_pinned {
++            entries.push((
++                MenuAction::CreateGroup(target_tab_id),
++                "Add tab to new group...".to_string(),
++                Some(GroupColor::Gold.rgb()),
++            ));
++            for g in &existing_groups {
++                entries.push((
++                    MenuAction::AddTabToGroup(target_tab_id, g.id),
++                    format!("Add tab to \"{}\"", g.name),
++                    Some(g.color.rgb()),
++                ));
++            }
++        }
++        entries.push((
++            MenuAction::TabNavigator,
++            "Show Tab Navigator".to_string(),
++            None,
++        ));
++
++        let heading = match &current_group {
++            Some(g) => format!("Tab Group: {}", g.name),
++            None if is_pinned => "Pinned Tab".to_string(),
++            None => "Tab Groups".to_string(),
++        };
++
++        self.launch_menu_overlay(active_tab, heading, entries);
++    }
++
++    pub fn show_tab_group_menu_for_group(&mut self, group_id: u64) {
++        let Some(g) = get_group(group_id) else {
++            return;
++        };
++        let mux = Mux::get();
++        let Some(active_tab) = mux.get_active_tab_for_window(self.mux_window_id) else {
++            return;
++        };
++
++        let toggle_label = if g.collapsed {
++            format!("Expand group \"{}\"", g.name)
++        } else {
++            format!("Collapse group \"{}\"", g.name)
++        };
++        let entries = vec![
++            (
++                MenuAction::ToggleCollapse(g.id),
++                toggle_label,
++                Some(g.color.rgb()),
++            ),
++            (
++                MenuAction::RenameGroup(g.id, g.name.clone()),
++                format!("Rename group \"{}\"...", g.name),
++                None,
++            ),
++            (
++                MenuAction::PickColor(g.id),
++                format!("Change color of \"{}\"...", g.name),
++                Some(g.color.rgb()),
++            ),
++            (
++                MenuAction::NewTabInGroup(g.id),
++                format!("New tab in \"{}\"", g.name),
++                None,
++            ),
++            (
++                MenuAction::MoveGroup(g.id, -1),
++                format!("Move group \"{}\" left", g.name),
++                None,
++            ),
++            (
++                MenuAction::MoveGroup(g.id, 1),
++                format!("Move group \"{}\" right", g.name),
++                None,
++            ),
++            (
++                MenuAction::UngroupAll(g.id),
++                format!("Ungroup all tabs in \"{}\"", g.name),
++                None,
++            ),
++        ];
++
++        self.launch_menu_overlay(active_tab, format!("Tab Group: {}", g.name), entries);
++    }
++
++    fn launch_menu_overlay(
++        &mut self,
++        active_tab: std::sync::Arc<mux::tab::Tab>,
++        heading: String,
++        entries: Vec<(MenuAction, String, Option<(u8, u8, u8)>)>,
++    ) {
++        let Some(window) = self.window.clone() else {
++            return;
++        };
++        let mux_window_id = self.mux_window_id;
++        let term_size = self.terminal_size;
++
++        let (overlay, future) = start_overlay(self, &active_tab, move |_tab_id, mut term| {
++            term.set_raw_mode()?;
++            let chosen = run_selector_overlay(&mut term, &heading, &entries, false)?;
++            let Some(action) = chosen else {
++                return Ok(());
++            };
++            match action {
++                MenuAction::CreateGroup(tid) => {
++                    if let Some(name) = run_name_prompt(&mut term, "New Tab Group", "")? {
++                        let color = run_color_picker(&mut term, "Pick Group Color", false)?;
++                        dispatch_apply(window, move |tw| {
++                            create_group_for_tab(mux_window_id, tid, name, color);
++                            tw.update_title();
++                            if let Some(w) = tw.window.as_ref() {
++                                w.invalidate();
++                            }
++                        });
++                    }
++                }
++                MenuAction::RenameGroup(gid, current) => {
++                    if let Some(name) = run_name_prompt(&mut term, "Rename Tab Group", &current)? {
++                        dispatch_apply(window, move |tw| {
++                            rename_group(gid, name);
++                            tw.update_title();
++                            if let Some(w) = tw.window.as_ref() {
++                                w.invalidate();
++                            }
++                        });
++                    }
++                }
++                MenuAction::PickColor(gid) => {
++                    if let Some(color) = run_color_picker(&mut term, "Pick Group Color", true)? {
++                        dispatch_apply(window, move |tw| {
++                            recolor_group(gid, color);
++                            tw.update_title();
++                            if let Some(w) = tw.window.as_ref() {
++                                w.invalidate();
++                            }
++                        });
++                    }
++                }
++                MenuAction::AddTabToGroup(tid, gid) => {
++                    dispatch_apply(window, move |tw| {
++                        add_tab_to_group(mux_window_id, tid, gid);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
++                MenuAction::RemoveTab(tid) => {
++                    dispatch_apply(window, move |tw| {
++                        remove_tab_from_group(mux_window_id, tid);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
++                MenuAction::ToggleCollapse(gid) => {
++                    dispatch_apply(window, move |tw| {
++                        toggle_collapse(mux_window_id, gid);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
++                MenuAction::MoveGroup(gid, dir) => {
++                    dispatch_apply(window, move |tw| {
++                        move_group_step(mux_window_id, gid, dir);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
++                MenuAction::UngroupAll(gid) => {
++                    dispatch_apply(window, move |tw| {
++                        ungroup_all(gid);
++                        tw.update_title();
++                        if let Some(w) = tw.window.as_ref() {
++                            w.invalidate();
++                        }
++                    });
++                }
++                MenuAction::NewTabInGroup(gid) => {
++                    promise::spawn::spawn_into_main_thread(async move {
++                        let mux = Mux::get();
++                        let domain = mux.default_domain();
++                        let cwd = mux
++                            .get_active_tab_for_window(mux_window_id)
++                            .and_then(|t| t.get_active_pane())
++                            .and_then(|p| {
++                                p.get_current_working_dir(mux::pane::CachePolicy::AllowStale)
++                            })
++                            .and_then(|u| u.to_file_path().ok())
++                            .map(|p| p.to_string_lossy().into_owned());
++                        if let Ok(new_tab) = domain.spawn(term_size, None, cwd, mux_window_id).await
++                        {
++                            let new_tid = new_tab.tab_id();
++                            add_tab_to_group(mux_window_id, new_tid, gid);
++                            if let Some(mut win) = mux.get_window_mut(mux_window_id) {
++                                if let Some(idx) = win.get_tab_idx_for_id(new_tid) {
++                                    win.remember_and_set_active_tab_idx(idx);
++                                }
++                            }
++                            dispatch_apply(window, |tw| {
++                                tw.update_title();
++                                if let Some(w) = tw.window.as_ref() {
++                                    w.invalidate();
++                                }
++                            });
++                        }
++                    })
++                    .detach();
++                }
++                MenuAction::TabNavigator => {
++                    dispatch_apply(window, |tw| {
++                        tw.show_tab_navigator();
++                    });
++                }
++            }
++            Ok(())
++        });
++        self.assign_overlay(active_tab.tab_id(), overlay);
++        promise::spawn::spawn(future).detach();
++    }
++}
++
++fn dispatch_apply<F>(window: Window, f: F)
++where
++    F: FnOnce(&mut TermWindow) + Send + Sync + 'static,
++{
++    window.notify(TermWindowNotif::Apply(Box::new(f)));
++}
++
++#[derive(Clone, Debug)]
++enum MenuAction {
++    CreateGroup(TabId),
++    AddTabToGroup(TabId, u64),
++    RenameGroup(u64, String),
++    PickColor(u64),
++    ToggleCollapse(u64),
++    MoveGroup(u64, isize),
++    NewTabInGroup(u64),
++    RemoveTab(TabId),
++    UngroupAll(u64),
++    TabNavigator,
++}
++
++fn run_selector_overlay<T: Clone>(
++    term: &mut TermWizTerminal,
++    heading: &str,
++    entries: &[(T, String, Option<(u8, u8, u8)>)],
++    debounce_initial_click: bool,
++) -> anyhow::Result<Option<T>> {
++    if entries.is_empty() {
++        return Ok(None);
++    }
++    let mut selected = 0usize;
++    let header_rows = 3usize;
++    let opened_at = Instant::now();
++
++    loop {
++        let mut changes = vec![
++            Change::ClearScreen(ColorAttribute::Default),
++            Change::CursorPosition {
++                x: Position::Absolute(0),
++                y: Position::Absolute(0),
++            },
++            Change::Attribute(AttributeChange::Intensity(Intensity::Bold)),
++            Change::Attribute(AttributeChange::Foreground(
++                ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple::from((
++                    0xd4u8, 0xa8u8, 0x53u8,
++                ))),
++            )),
++            Change::Text(format!("  {heading}\r\n")),
++            Change::Attribute(AttributeChange::Foreground(ColorAttribute::Default)),
++            Change::Attribute(AttributeChange::Intensity(Intensity::Normal)),
++            Change::Text(
++                "  Click or use ↑/↓ + Enter (1-9 shortcut, Esc to cancel)\r\n\r\n".to_string(),
++            ),
++        ];
++
++        for (i, (_, label, swatch)) in entries.iter().enumerate() {
++            let is_sel = i == selected;
++            let prefix = if is_sel { "  ▸ " } else { "    " };
++            let key_hint = if i < 9 {
++                format!("{}. ", i + 1)
++            } else {
++                "   ".to_string()
++            };
++            if is_sel {
++                changes.push(Change::Attribute(AttributeChange::Intensity(
++                    Intensity::Bold,
++                )));
++                changes.push(Change::Attribute(AttributeChange::Foreground(
++                    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple::from((
++                        0xd4u8, 0xa8u8, 0x53u8,
++                    ))),
++                )));
++            }
++            changes.push(Change::Text(format!("{prefix}{key_hint}")));
++            if let Some((r, g, b)) = swatch {
++                changes.push(Change::Attribute(AttributeChange::Foreground(
++                    ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple::from((*r, *g, *b))),
++                )));
++                changes.push(Change::Text("● ".to_string()));
++                if is_sel {
++                    changes.push(Change::Attribute(AttributeChange::Foreground(
++                        ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple::from((
++                            0xd4u8, 0xa8u8, 0x53u8,
++                        ))),
++                    )));
++                } else {
++                    changes.push(Change::Attribute(AttributeChange::Foreground(
++                        ColorAttribute::Default,
++                    )));
++                }
++            }
++            changes.push(Change::Text(format!("{label}\r\n")));
++            changes.push(Change::Attribute(AttributeChange::Foreground(
++                ColorAttribute::Default,
++            )));
++            changes.push(Change::Attribute(AttributeChange::Intensity(
++                Intensity::Normal,
++            )));
++        }
++
++        term.render(&changes)?;
++        term.flush()?;
++
++        match term.poll_input(None)? {
++            Some(InputEvent::Key(KeyEvent { key, modifiers })) => match key {
++                KeyCode::Escape => return Ok(None),
++                KeyCode::Char('C' | 'G') if modifiers.contains(Modifiers::CTRL) => return Ok(None),
++                KeyCode::Char('q') => return Ok(None),
++                KeyCode::UpArrow | KeyCode::Char('k') => {
++                    selected = if selected == 0 {
++                        entries.len() - 1
++                    } else {
++                        selected - 1
++                    };
++                }
++                KeyCode::DownArrow | KeyCode::Char('j') => {
++                    selected = (selected + 1) % entries.len();
++                }
++                KeyCode::Enter => {
++                    return Ok(Some(entries[selected].0.clone()));
++                }
++                KeyCode::Char(c) if ('1'..='9').contains(&c) => {
++                    let idx = (c as usize) - ('1' as usize);
++                    if idx < entries.len() {
++                        return Ok(Some(entries[idx].0.clone()));
++                    }
++                }
++                _ => {}
++            },
++            Some(InputEvent::Mouse(mouse)) => {
++                if mouse.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
++                    if mouse.mouse_buttons.contains(MouseButtons::WHEEL_POSITIVE) {
++                        selected = selected.saturating_sub(1);
++                    } else {
++                        selected = (selected + 1).min(entries.len() - 1);
++                    }
++                    continue;
++                }
++                if mouse.mouse_buttons.contains(MouseButtons::RIGHT) {
++                    return Ok(None);
++                }
++                let row = mouse.y as usize;
++                if row >= header_rows && row < header_rows + entries.len() {
++                    let idx = row - header_rows;
++                    if mouse.mouse_buttons.contains(MouseButtons::LEFT) {
++                        if !debounce_initial_click || opened_at.elapsed() >= MENU_CLICK_DEBOUNCE {
++                            return Ok(Some(entries[idx].0.clone()));
++                        }
++                    } else {
++                        selected = idx;
++                    }
++                }
++            }
++            None => return Ok(None),
++            _ => {}
++        }
++    }
++}
++
++fn run_color_picker(
++    term: &mut TermWizTerminal,
++    heading: &str,
++    debounce_initial_click: bool,
++) -> anyhow::Result<Option<GroupColor>> {
++    let entries: Vec<(GroupColor, String, Option<(u8, u8, u8)>)> = GroupColor::ALL
++        .iter()
++        .map(|&c| (c, c.label().to_string(), Some(c.rgb())))
++        .collect();
++    run_selector_overlay(term, heading, &entries, debounce_initial_click)
++}
++
++fn run_name_prompt(
++    term: &mut TermWizTerminal,
++    heading: &str,
++    initial: &str,
++) -> anyhow::Result<Option<String>> {
++    let mut buf = initial.to_string();
++    loop {
++        let changes = vec![
++            Change::ClearScreen(ColorAttribute::Default),
++            Change::CursorPosition {
++                x: Position::Absolute(0),
++                y: Position::Absolute(0),
++            },
++            Change::Attribute(AttributeChange::Intensity(Intensity::Bold)),
++            Change::Attribute(AttributeChange::Foreground(
++                ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple::from((
++                    0xd4u8, 0xa8u8, 0x53u8,
++                ))),
++            )),
++            Change::Text(format!("  {heading}\r\n")),
++            Change::Attribute(AttributeChange::Foreground(ColorAttribute::Default)),
++            Change::Attribute(AttributeChange::Intensity(Intensity::Normal)),
++            Change::Text("  Type a group name and press Enter (Esc to cancel)\r\n\r\n".to_string()),
++            Change::Text(format!("  Group name: {buf}")),
++        ];
++        term.render(&changes)?;
++        term.flush()?;
++
++        match term.poll_input(None)? {
++            Some(InputEvent::Key(KeyEvent { key, modifiers })) => match key {
++                KeyCode::Escape => return Ok(None),
++                KeyCode::Char('C' | 'G') if modifiers.contains(Modifiers::CTRL) => return Ok(None),
++                KeyCode::Char('U') if modifiers.contains(Modifiers::CTRL) => buf.clear(),
++                KeyCode::Char('W') if modifiers.contains(Modifiers::CTRL) => {
++                    while buf.ends_with(' ') {
++                        buf.pop();
++                    }
++                    while let Some(c) = buf.chars().next_back() {
++                        if c == ' ' {
++                            break;
++                        }
++                        buf.pop();
++                    }
++                }
++                KeyCode::Enter => {
++                    let trimmed = buf.trim().to_string();
++                    if trimmed.is_empty() {
++                        return Ok(None);
++                    }
++                    return Ok(Some(trimmed));
++                }
++                KeyCode::Backspace => {
++                    buf.pop();
++                }
++                KeyCode::Char(c)
++                    if !modifiers.contains(Modifiers::CTRL)
++                        && !modifiers.contains(Modifiers::ALT)
++                        && !c.is_control() =>
++                {
++                    if buf.chars().count() < 28 {
++                        buf.push(c);
++                    }
++                }
++                _ => {}
++            },
++            Some(InputEvent::Paste(text)) => {
++                for c in text.chars() {
++                    if !c.is_control() && buf.chars().count() < 28 {
++                        buf.push(c);
++                    }
++                }
++            }
++            None => return Ok(None),
++            _ => {}
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn reorder_block_moves_group_left_and_right_atomically() {
++        // Tabs: [0, 1, (2, 3), 4, 5]
++        // Move group (2..=3) before index 1 -> [0, 2, 3, 1, 4, 5]
++        assert_eq!(
++            reorder_block_indices(6, 2, 3, 1),
++            Some(vec![0, 2, 3, 1, 4, 5])
++        );
++        // Move group (2..=3) after index 4 (insert_before 5) -> [0, 1, 4, 2, 3, 5]
++        assert_eq!(
++            reorder_block_indices(6, 2, 3, 5),
++            Some(vec![0, 1, 4, 2, 3, 5])
++        );
++        // Move group (2..=3) to very end (insert_before 6) -> [0, 1, 4, 5, 2, 3]
++        assert_eq!(
++            reorder_block_indices(6, 2, 3, 6),
++            Some(vec![0, 1, 4, 5, 2, 3])
++        );
++        // No-op when inserting inside or adjacent to own span
++        assert_eq!(reorder_block_indices(6, 2, 3, 2), None);
++        assert_eq!(reorder_block_indices(6, 2, 3, 3), None);
++        assert_eq!(reorder_block_indices(6, 2, 3, 4), None);
++    }
++
++    #[test]
++    fn group_color_cycle_and_rgb() {
++        assert_eq!(GroupColor::for_index(0), GroupColor::Gold);
++        assert_eq!(
++            GroupColor::for_index(GroupColor::ALL.len()),
++            GroupColor::Gold
++        );
++        assert_eq!(GroupColor::Gold.rgb(), (0xd4, 0xa8, 0x53));
++        assert_eq!(GroupColor::Gold.label(), "Gold");
++    }
++
++    #[test]
++    fn saved_tab_group_roundtrip_serde() {
++        let g = SavedTabGroup {
++            id: 7,
++            name: "Agents".to_string(),
++            color: GroupColor::Gold,
++            collapsed: true,
++        };
++        let json = serde_json::to_string(&g).unwrap();
++        let parsed: SavedTabGroup = serde_json::from_str(&json).unwrap();
++        assert_eq!(g, parsed);
 +    }
 +}
