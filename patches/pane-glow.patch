@@ -3281,15 +3281,14 @@ index 0bf46f4..ad72e4a 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..b653149
+index 0000000..debc562
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,1745 @@
+@@ -0,0 +1,1748 @@
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
 +use crate::termwindow::{TermWindow, TermWindowNotif, UIItemType};
 +use ::window::{CursorIcon, MouseEvent, Window, WindowOps};
-+use mux::domain::Domain;
 +use mux::tab::TabId;
 +use mux::termwiztermtab::TermWizTerminal;
 +use mux::window::WindowId;
@@ -3556,10 +3555,10 @@ index 0000000..b653149
 +            return Ok(0usize);
 +        };
 +        let globals = lua.globals();
-+        let Ok(wezterm_tbl) = globals.get::<mlua::Table>("wezterm") else {
++        let Ok(wezterm_tbl) = globals.get::<_, mlua::Table>("wezterm") else {
 +            return Ok(0usize);
 +        };
-+        let Ok(global_val) = wezterm_tbl.get::<mlua::Value>("GLOBAL") else {
++        let Ok(global_val) = wezterm_tbl.get::<_, mlua::Value>("GLOBAL") else {
 +            return Ok(0usize);
 +        };
 +        let check_fn: mlua::Function = lua
@@ -3671,9 +3670,6 @@ index 0000000..b653149
 +
 +    let (will_collapse, member_indices): (bool, Vec<usize>) = {
 +        let mut store = STORE.lock();
-+        let Some(g) = store.groups.get_mut(&group_id) else {
-+            return;
-+        };
 +        let members: Vec<usize> = tab_ids
 +            .iter()
 +            .enumerate()
@@ -3684,6 +3680,9 @@ index 0000000..b653149
 +        if members.is_empty() {
 +            return;
 +        }
++        let Some(g) = store.groups.get_mut(&group_id) else {
++            return;
++        };
 +        // Keep expanded if every tab in the window belongs to this group
 +        if !g.collapsed && members.len() >= tab_ids.len() {
 +            return;
@@ -4686,35 +4685,39 @@ index 0000000..b653149
 +                    });
 +                }
 +                MenuAction::NewTabInGroup(gid) => {
-+                    promise::spawn::spawn_into_main_thread(async move {
-+                        let mux = Mux::get();
-+                        let domain = mux.default_domain();
-+                        let cwd = mux
-+                            .get_active_tab_for_window(mux_window_id)
-+                            .and_then(|t| t.get_active_pane())
-+                            .and_then(|p| {
-+                                p.get_current_working_dir(mux::pane::CachePolicy::AllowStale)
-+                            })
-+                            .and_then(|u| u.to_file_path().ok())
-+                            .map(|p| p.to_string_lossy().into_owned());
-+                        if let Ok(new_tab) = domain.spawn(term_size, None, cwd, mux_window_id).await
-+                        {
-+                            let new_tid = new_tab.tab_id();
-+                            add_tab_to_group(mux_window_id, new_tid, gid);
-+                            if let Some(mut win) = mux.get_window_mut(mux_window_id) {
-+                                if let Some(idx) = win.get_tab_idx_for_id(new_tid) {
-+                                    win.remember_and_set_active_tab_idx(idx);
++                    let window_for_apply = window.clone();
++                    dispatch_apply(window, move |_tw| {
++                        promise::spawn::spawn(async move {
++                            let mux = Mux::get();
++                            let domain = mux.default_domain();
++                            let cwd = mux
++                                .get_active_tab_for_window(mux_window_id)
++                                .and_then(|t| t.get_active_pane())
++                                .and_then(|p| {
++                                    p.get_current_working_dir(mux::pane::CachePolicy::AllowStale)
++                                })
++                                .and_then(|u| u.to_file_path().ok())
++                                .map(|p| p.to_string_lossy().into_owned());
++                            if let Ok(new_tab) =
++                                domain.spawn(term_size, None, cwd, mux_window_id).await
++                            {
++                                let new_tid = new_tab.tab_id();
++                                add_tab_to_group(mux_window_id, new_tid, gid);
++                                if let Some(mut win) = mux.get_window_mut(mux_window_id) {
++                                    if let Some(idx) = win.get_tab_idx_for_id(new_tid) {
++                                        win.remember_and_set_active_tab_idx(idx);
++                                    }
 +                                }
++                                dispatch_apply(window_for_apply, |tw| {
++                                    tw.update_title();
++                                    if let Some(w) = tw.window.as_ref() {
++                                        w.invalidate();
++                                    }
++                                });
 +                            }
-+                            dispatch_apply(window, |tw| {
-+                                tw.update_title();
-+                                if let Some(w) = tw.window.as_ref() {
-+                                    w.invalidate();
-+                                }
-+                            });
-+                        }
-+                    })
-+                    .detach();
++                        })
++                        .detach();
++                    });
 +                }
 +                MenuAction::TabNavigator => {
 +                    dispatch_apply(window, |tw| {
