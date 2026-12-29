@@ -2539,7 +2539,7 @@ index 2fc9bf9..dff99ff 100644
 +    Line::from_cells(cells, SEQ_ZERO)
 +}
 diff --git a/wezterm-gui/src/termwindow/mod.rs b/wezterm-gui/src/termwindow/mod.rs
-index 8111e74..2809634 100644
+index 8111e74..4498fb1 100644
 --- a/wezterm-gui/src/termwindow/mod.rs
 +++ b/wezterm-gui/src/termwindow/mod.rs
 @@ -83,6 +83,7 @@ pub mod render;
@@ -2591,6 +2591,15 @@ index 8111e74..2809634 100644
              last_ui_item: None,
              is_click_to_focus_window: false,
              key_table_state: KeyTableState::default(),
+@@ -858,7 +865,7 @@ impl TermWindow {
+             let mut myself = tw.borrow_mut();
+             let webgpu = match config.front_end {
+                 FrontEndSelection::WebGpu => Some(Rc::new(
+-                    WebGpuState::new(&window, dimensions, &config).await?,
++                    WebGpuState::new(&window, myself.dimensions, &config).await?,
+                 )),
+                 _ => None,
+             };
 @@ -2194,6 +2201,9 @@ impl TermWindow {
          };
  
@@ -2838,10 +2847,10 @@ index 3136f28..32da461 100644
          }
 diff --git a/wezterm-gui/src/termwindow/render/pane_glow.rs b/wezterm-gui/src/termwindow/render/pane_glow.rs
 new file mode 100644
-index 0000000..b41fe0f
+index 0000000..34ca4d2
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/render/pane_glow.rs
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,432 @@
 +use crate::quad::TripleLayerQuadAllocator;
 +use ::window::color::LinearRgba;
 +use mux::pane::PaneId;
@@ -3105,12 +3114,7 @@ index 0000000..b41fe0f
 +        let inner_h = h - 2.0 * t;
 +        if inner_h > 0.0 {
 +            self.filled_rectangle(layers, 2, euclid::rect(x, y + t, t, inner_h), color)?;
-+            self.filled_rectangle(
-+                layers,
-+                2,
-+                euclid::rect(x + w - t, y + t, t, inner_h),
-+                color,
-+            )?;
++            self.filled_rectangle(layers, 2, euclid::rect(x + w - t, y + t, t, inner_h), color)?;
 +        }
 +        Ok(())
 +    }
@@ -3211,7 +3215,9 @@ index 0000000..b41fe0f
 +            let x0 = if pos.left == 0 {
 +                border.left.get() as f32
 +            } else {
-+                padding_left + border.left.get() as f32 + (pos.left as f32 - 0.5) * cell_width
++                padding_left
++                    + border.left.get() as f32
++                    + (pos.left as f32 - 0.5) * cell_width
 +                    + split_gap
 +            };
 +            let x1 = if pos.left + pos.width >= self.terminal_size.cols as usize {
@@ -3278,7 +3284,7 @@ index 0000000..b41fe0f
 +    }
 +}
 diff --git a/wezterm-gui/src/termwindow/render/tab_bar.rs b/wezterm-gui/src/termwindow/render/tab_bar.rs
-index 0bf46f4..ad72e4a 100644
+index 0bf46f4..89b73b5 100644
 --- a/wezterm-gui/src/termwindow/render/tab_bar.rs
 +++ b/wezterm-gui/src/termwindow/render/tab_bar.rs
 @@ -1,4 +1,5 @@
@@ -3287,7 +3293,7 @@ index 0bf46f4..ad72e4a 100644
  use crate::termwindow::render::RenderScreenLineParams;
  use crate::utilsprites::RenderMetrics;
  use config::ConfigHandle;
-@@ -103,6 +104,50 @@ impl crate::TermWindow {
+@@ -103,6 +104,60 @@ impl crate::TermWindow {
              layers,
          )?;
  
@@ -3316,7 +3322,12 @@ index 0bf46f4..ad72e4a 100644
 +            let y_bottom = (tab_bar_y + cell_h - bar_h).max(tab_bar_y);
 +            self.filled_rectangle(layers, 2, euclid::rect(x0, y_bottom, w, bar_h), color)?;
 +            if is_dragging_group {
-+                self.filled_rectangle(layers, 2, euclid::rect(x0, tab_bar_y, w, underline_h), color)?;
++                self.filled_rectangle(
++                    layers,
++                    2,
++                    euclid::rect(x0, tab_bar_y, w, underline_h),
++                    color,
++                )?;
 +            }
 +        }
 +
@@ -3330,7 +3341,12 @@ index 0bf46f4..ad72e4a 100644
 +                    let drag_h = (2.5 * dpi_scale).round().max(2.0);
 +                    let y_bottom = (tab_bar_y + cell_h - drag_h).max(tab_bar_y);
 +                    self.filled_rectangle(layers, 2, euclid::rect(x0, y_bottom, w, drag_h), gold)?;
-+                    self.filled_rectangle(layers, 2, euclid::rect(x0, tab_bar_y, w, underline_h), gold)?;
++                    self.filled_rectangle(
++                        layers,
++                        2,
++                        euclid::rect(x0, tab_bar_y, w, underline_h),
++                        gold,
++                    )?;
 +                }
 +            }
 +        }
@@ -3340,10 +3356,10 @@ index 0bf46f4..ad72e4a 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..10e2d20
+index 0000000..2947414
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,2425 @@
+@@ -0,0 +1,2514 @@
 +#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
@@ -3358,6 +3374,8 @@ index 0000000..10e2d20
 +use parking_lot::Mutex;
 +use serde::{Deserialize, Serialize};
 +use std::collections::HashMap;
++#[cfg(target_os = "macos")]
++use std::sync::atomic::{AtomicBool, Ordering};
 +use std::sync::LazyLock;
 +#[cfg(not(target_os = "macos"))]
 +use std::time::{Duration, Instant};
@@ -3500,6 +3518,29 @@ index 0000000..10e2d20
 +
 +static STORE: LazyLock<Mutex<TabGroupStore>> =
 +    LazyLock::new(|| Mutex::new(TabGroupStore::default()));
++
++#[cfg(target_os = "macos")]
++static MACOS_MODAL_ACTIVE: AtomicBool = AtomicBool::new(false);
++
++#[cfg(target_os = "macos")]
++struct MacosModalGuard;
++
++#[cfg(target_os = "macos")]
++impl MacosModalGuard {
++    fn try_acquire() -> Option<Self> {
++        MACOS_MODAL_ACTIVE
++            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
++            .ok()
++            .map(|_| Self)
++    }
++}
++
++#[cfg(target_os = "macos")]
++impl Drop for MacosModalGuard {
++    fn drop(&mut self) {
++        MACOS_MODAL_ACTIVE.store(false, Ordering::Release);
++    }
++}
 +
 +pub fn group_for_tab(tab_id: TabId) -> Option<TabGroup> {
 +    let store = STORE.lock();
@@ -3781,20 +3822,22 @@ index 0000000..10e2d20
 +/// Returns `(member_count, any_tab_needs_close_confirmation)` for `group_id` in `window_id`.
 +pub fn group_delete_info(window_id: WindowId, group_id: u64) -> (usize, bool) {
 +    let mux = Mux::get();
-+    let Some(win) = mux.get_window(window_id) else {
-+        return (0, false);
-+    };
-+    let store = STORE.lock();
-+    let mut count = 0usize;
-+    let mut needs_confirm = false;
-+    for tab in win.iter_tabs() {
-+        if store.tab_to_group.get(&tab.tab_id()).copied() == Some(group_id) {
-+            count += 1;
-+            if !tab.can_close_without_prompting(CloseReason::Tab) {
-+                needs_confirm = true;
-+            }
++    // Snapshot Arc<Tab> handles and drop both Mux and STORE locks before calling
++    // can_close_without_prompting(), which may invoke Lua (mux-is-process-stateful).
++    let member_tabs: Vec<std::sync::Arc<mux::tab::Tab>> = match mux.get_window(window_id) {
++        Some(win) => {
++            let store = STORE.lock();
++            win.iter_tabs()
++                .filter(|tab| store.tab_to_group.get(&tab.tab_id()).copied() == Some(group_id))
++                .cloned()
++                .collect()
 +        }
-+    }
++        None => return (0, false),
++    };
++    let count = member_tabs.len();
++    let needs_confirm = member_tabs
++        .iter()
++        .any(|tab| !tab.can_close_without_prompting(CloseReason::Tab));
 +    (count, needs_confirm)
 +}
 +
@@ -3891,12 +3934,17 @@ index 0000000..10e2d20
 +/// Moves a newly spawned ungrouped tab right after `after_tab_id` (respecting pinned tabs).
 +pub fn move_tab_right_after(window_id: WindowId, tab_id: TabId, after_tab_id: TabId) {
 +    let mux = Mux::get();
++    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(win) => win.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return,
++    };
++    let pinned = pinned_count_for_tabs(&initial_ids);
 +    let Some(mut win) = mux.get_window_mut(window_id) else {
 +        return;
 +    };
 +    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
 +    let total = tab_ids.len();
-+    let pinned = pinned_count_for_tabs(&tab_ids);
++    let pinned = pinned.min(total);
 +    let (Some(cur_idx), Some(anchor_idx)) = (
 +        tab_ids.iter().position(|&id| id == tab_id),
 +        tab_ids.iter().position(|&id| id == after_tab_id),
@@ -3918,11 +3966,16 @@ index 0000000..10e2d20
 +
 +pub fn add_tab_to_group(window_id: WindowId, tab_id: TabId, group_id: u64) {
 +    let mux = Mux::get();
++    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(win) => win.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return,
++    };
++    let pinned = pinned_count_for_tabs(&initial_ids);
 +    let Some(mut win) = mux.get_window_mut(window_id) else {
 +        return;
 +    };
 +    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
-+    let pinned = pinned_count_for_tabs(&tab_ids);
++    let pinned = pinned.min(tab_ids.len());
 +    let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
 +        return;
 +    };
@@ -4050,6 +4103,14 @@ index 0000000..10e2d20
 +/// Atomically moves an entire contiguous tab group so it sits starting before `insert_before_idx`.
 +pub fn move_group_block(window_id: WindowId, group_id: u64, insert_before_idx: usize) -> bool {
 +    let mux = Mux::get();
++    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(win) => win.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return false,
++    };
++    if initial_ids.len() <= 1 {
++        return false;
++    }
++    let pinned = pinned_count_for_tabs(&initial_ids);
 +    let Some(mut win) = mux.get_window_mut(window_id) else {
 +        return false;
 +    };
@@ -4058,7 +4119,7 @@ index 0000000..10e2d20
 +    if total <= 1 {
 +        return false;
 +    }
-+    let pinned = pinned_count_for_tabs(&tab_ids);
++    let pinned = pinned.min(total);
 +    let Some((g_start, g_end)) = group_span_in_ids(&tab_ids, group_id) else {
 +        return false;
 +    };
@@ -4240,34 +4301,29 @@ index 0000000..10e2d20
 +
 +    pub fn begin_tab_drag(&mut self, tab_idx: usize, event: &MouseEvent) {
 +        let mux = Mux::get();
-+        let (tab_id, pinned_count) = match mux.get_window(self.mux_window_id) {
-+            Some(w) => {
-+                let ids: Vec<TabId> = w.iter_tabs().map(|t| t.tab_id()).collect();
-+                let tid = ids.get(tab_idx).copied();
-+                let pinned = pinned_count_for_tabs(&ids);
-+                (tid, pinned)
-+            }
-+            None => (None, 0),
++        let ids: Vec<TabId> = match mux.get_window(self.mux_window_id) {
++            Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++            None => return,
 +        };
-+        if let Some(tab_id) = tab_id {
-+            self.tab_drag = Some(TabDragState::Tab {
-+                tab_id,
-+                start_x: event.coords.x,
-+                moved: false,
-+                pinned_count,
-+            });
-+        }
++        let Some(&tab_id) = ids.get(tab_idx) else {
++            return;
++        };
++        let pinned_count = pinned_count_for_tabs(&ids);
++        self.tab_drag = Some(TabDragState::Tab {
++            tab_id,
++            start_x: event.coords.x,
++            moved: false,
++            pinned_count,
++        });
 +    }
 +
 +    pub fn begin_group_drag(&mut self, group_id: u64, event: &MouseEvent) {
 +        let mux = Mux::get();
-+        let pinned_count = match mux.get_window(self.mux_window_id) {
-+            Some(w) => {
-+                let ids: Vec<TabId> = w.iter_tabs().map(|t| t.tab_id()).collect();
-+                pinned_count_for_tabs(&ids)
-+            }
-+            None => 0,
++        let ids: Vec<TabId> = match mux.get_window(self.mux_window_id) {
++            Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++            None => Vec::new(),
 +        };
++        let pinned_count = pinned_count_for_tabs(&ids);
 +        self.tab_drag = Some(TabDragState::Group {
 +            group_id,
 +            start_x: event.coords.x,
@@ -4476,7 +4532,7 @@ index 0000000..10e2d20
 +                    lx0,
 +                    lx1,
 +                ) => {
-+                    if left_idx >= pinned && mx < (lx0 + lx1) / 2 {
++                    if left_idx >= pinned && left_idx < tab_ids.len() && mx < (lx0 + lx1) / 2 {
 +                        let left_group = group_for_tab(tab_ids[left_idx]).map(|g| g.id);
 +                        return move_single_tab_with_group(
 +                            self.mux_window_id,
@@ -4540,7 +4596,8 @@ index 0000000..10e2d20
 +                        rx0,
 +                        rx1,
 +                    ) => {
-+                        if right_idx >= pinned && mx > (rx0 + rx1) / 2 {
++                        if right_idx >= pinned && right_idx < tab_ids.len() && mx > (rx0 + rx1) / 2
++                        {
 +                            let right_group = group_for_tab(tab_ids[right_idx]).map(|g| g.id);
 +                            return move_single_tab_with_group(
 +                                self.mux_window_id,
@@ -4674,20 +4731,21 @@ index 0000000..10e2d20
 +    #[cfg(not(target_os = "macos"))]
 +    pub fn show_tab_group_menu_for_tab(&mut self, tab_idx: usize) {
 +        let mux = Mux::get();
-+        let (target_tab_id, is_pinned, active_tab) = {
++        let (tab_ids, active_tab) = {
 +            let Some(win) = mux.get_window(self.mux_window_id) else {
 +                return;
 +            };
 +            let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
-+            let pinned = pinned_count_for_tabs(&tab_ids);
-+            let Some(&tid) = tab_ids.get(tab_idx) else {
-+                return;
-+            };
 +            let Some(active) = win.get_active_tab().cloned() else {
 +                return;
 +            };
-+            (tid, tab_idx < pinned, active)
++            (tab_ids, active)
 +        };
++        let Some(&target_tab_id) = tab_ids.get(tab_idx) else {
++            return;
++        };
++        let pinned = pinned_count_for_tabs(&tab_ids);
++        let is_pinned = tab_idx < pinned;
 +
 +        let existing_groups = groups_in_window(self.mux_window_id);
 +        let current_group = group_for_tab(target_tab_id);
@@ -5127,9 +5185,11 @@ index 0000000..10e2d20
 +
 +    let (can_move_left, can_move_right) = {
 +        let mux = Mux::get();
-+        let can_move = match mux.get_window(window_id) {
-+            Some(win) => {
-+                let ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++        let ids: Option<Vec<TabId>> = mux
++            .get_window(window_id)
++            .map(|win| win.iter_tabs().map(|t| t.tab_id()).collect());
++        match ids {
++            Some(ids) => {
 +                let pinned = pinned_count_for_tabs(&ids);
 +                match group_span_in_ids(&ids, g.id) {
 +                    Some((s, e)) => (s > pinned, e + 1 < ids.len()),
@@ -5137,8 +5197,7 @@ index 0000000..10e2d20
 +                }
 +            }
 +            None => (false, false),
-+        };
-+        can_move
++        }
 +    };
 +
 +    if include_new_tab_in_group {
@@ -5243,18 +5302,20 @@ index 0000000..10e2d20
 +) {
 +    use ::window::os::macos::menu::{show_context_menu, ContextMenuEntry};
 +
-+    let mux = Mux::get();
-+    let (target_tab_id, is_pinned) = {
-+        let Some(win) = mux.get_window(mux_window_id) else {
-+            return;
-+        };
-+        let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
-+        let pinned = pinned_count_for_tabs(&tab_ids);
-+        let Some(&tid) = tab_ids.get(tab_idx) else {
-+            return;
-+        };
-+        (tid, tab_idx < pinned)
++    let Some(_modal_guard) = MacosModalGuard::try_acquire() else {
++        return;
 +    };
++
++    let mux = Mux::get();
++    let tab_ids: Vec<TabId> = match mux.get_window(mux_window_id) {
++        Some(win) => win.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return,
++    };
++    let Some(&target_tab_id) = tab_ids.get(tab_idx) else {
++        return;
++    };
++    let pinned = pinned_count_for_tabs(&tab_ids);
++    let is_pinned = tab_idx < pinned;
 +
 +    let existing_groups = groups_in_window(mux_window_id);
 +    let current_group = group_for_tab(target_tab_id);
@@ -5345,6 +5406,10 @@ index 0000000..10e2d20
 +    group_id: u64,
 +) {
 +    use ::window::os::macos::menu::{show_context_menu, ContextMenuEntry};
++
++    let Some(_modal_guard) = MacosModalGuard::try_acquire() else {
++        return;
++    };
 +
 +    let Some(g) = get_group(group_id) else {
 +        return;
@@ -5768,9 +5833,266 @@ index 0000000..10e2d20
 +        // Moving tab from idx 0 to right after anchor at idx 2 -> lands at idx 2
 +        assert_eq!(compute_insert_after_index(5, 0, 2), 2);
 +    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_menu_separator_survives_autorelease_pool_drain() {
++        use ::window::os::macos::menu::rc::autoreleasepool;
++        use ::window::os::macos::menu::{Menu, MenuItem};
++
++        for _ in 0..32 {
++            autoreleasepool(|| {
++                let menu = Menu::new_with_title("TabContext");
++                menu.add_item(&MenuItem::new_with("New Tab to the Right", None, ""));
++                menu.add_item(&MenuItem::new_separator());
++
++                let sub_item = MenuItem::new_with("Group Color", None, "");
++                let sub_menu = Menu::new_with_title("Group Color");
++                sub_menu.add_item(&MenuItem::new_with("Gold", None, ""));
++                sub_menu.add_item(&MenuItem::new_separator());
++                sub_item.set_sub_menu(&sub_menu);
++                menu.add_item(&sub_item);
++
++                // Drop Menu before pool drains to reproduce the CFRunLoop ARP drain path.
++                drop(sub_menu);
++                drop(sub_item);
++                drop(menu);
++            });
++        }
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn macos_modal_guard_prevents_reentrancy() {
++        let guard = MacosModalGuard::try_acquire().expect("first acquire succeeds");
++        assert!(
++            MacosModalGuard::try_acquire().is_none(),
++            "nested acquire must be rejected while modal is active"
++        );
++        drop(guard);
++        let guard2 = MacosModalGuard::try_acquire().expect("acquire succeeds after drop");
++        drop(guard2);
++    }
++}
+diff --git a/window/src/os/macos/connection.rs b/window/src/os/macos/connection.rs
+index 8731003..da3e55c 100644
+--- a/window/src/os/macos/connection.rs
++++ b/window/src/os/macos/connection.rs
+@@ -11,7 +11,7 @@ use crate::spawn::*;
+ use crate::Appearance;
+ use cocoa::appkit::{NSApp, NSApplication, NSApplicationActivationPolicyRegular, NSScreen};
+ use cocoa::base::{id, nil};
+-use cocoa::foundation::{NSArray, NSInteger};
++use cocoa::foundation::{NSArray, NSInteger, NSPoint, NSRect, NSUInteger};
+ use objc::runtime::Object;
+ use objc::*;
+ use serde::Deserialize;
+@@ -178,6 +178,9 @@ impl ConnectionOps for Connection {
+         let mut virtual_rect = euclid::rect(0, 0, 0, 0);
+ 
+         let screens = unsafe { NSScreen::screens(nil) };
++        if screens.is_null() || unsafe { screens.count() } == 0 {
++            anyhow::bail!("no screens available");
++        }
+         for idx in 0..unsafe { screens.count() } {
+             let screen = unsafe { screens.objectAtIndex(idx) };
+             let screen = nsscreen_to_screen_info(screen);
+@@ -186,10 +189,20 @@ impl ConnectionOps for Connection {
+         }
+ 
+         // The screen with the menu bar is always index 0
+-        let main = nsscreen_to_screen_info(unsafe { screens.objectAtIndex(0) });
++        let main_screen = unsafe { screens.objectAtIndex(0) };
++        let main = nsscreen_to_screen_info(main_screen);
+ 
+-        // The active screen is known as the "main" screen in macOS
+-        let active = nsscreen_to_screen_info(unsafe { NSScreen::mainScreen(nil) });
++        // Pick the monitor under the mouse cursor (falling back to mainScreen / screens[0])
++        // so default_dpi() and new window placement match the active display.
++        let active_screen = unsafe {
++            let s = active_nsscreen();
++            if s.is_null() {
++                main_screen
++            } else {
++                s
++            }
++        };
++        let active = nsscreen_to_screen_info(active_screen);
+ 
+         Ok(Screens {
+             by_name,
+@@ -232,7 +245,11 @@ pub fn nsscreen_to_screen_info(screen: *mut Object) -> ScreenInfo {
+         None
+     };
+ 
+-    let scale = backing_frame.size.width / frame.size.width;
++    let scale = if frame.size.width > 0.0 {
++        backing_frame.size.width / frame.size.width
++    } else {
++        1.0
++    };
+ 
+     let config = config::configuration();
+     let effective_dpi = if let Some(dpi) = config.dpi_by_screen.get(&name).copied() {
+@@ -255,3 +272,156 @@ pub fn nsscreen_to_screen_info(screen: *mut Object) -> ScreenInfo {
+ extern "C" {
+     fn NSBeep();
+ }
++
++fn point_in_rect_half_open(pt: NSPoint, r: NSRect) -> bool {
++    r.size.width > 0.0
++        && r.size.height > 0.0
++        && pt.x >= r.origin.x
++        && pt.x < r.origin.x + r.size.width
++        && pt.y >= r.origin.y
++        && pt.y < r.origin.y + r.size.height
++}
++
++fn point_in_rect_closed(pt: NSPoint, r: NSRect) -> bool {
++    r.size.width > 0.0
++        && r.size.height > 0.0
++        && pt.x >= r.origin.x
++        && pt.x <= r.origin.x + r.size.width
++        && pt.y >= r.origin.y
++        && pt.y <= r.origin.y + r.size.height
++}
++
++pub(crate) fn screen_index_for_point(mouse: NSPoint, frames: &[NSRect]) -> Option<usize> {
++    if !mouse.x.is_finite() || !mouse.y.is_finite() {
++        return None;
++    }
++    frames
++        .iter()
++        .position(|&r| point_in_rect_half_open(mouse, r))
++        .or_else(|| frames.iter().position(|&r| point_in_rect_closed(mouse, r)))
++}
++
++/// Returns the `NSScreen` containing the current mouse cursor (`[NSEvent mouseLocation]`),
++/// falling back to `[NSScreen mainScreen]`, then `screens[0]`, or `nil` if no screens exist.
++/// Returned pointer is a non-owning/autoreleased `NSScreen*` — do NOT wrap in `StrongPtr::new`.
++pub(crate) unsafe fn active_nsscreen() -> id {
++    let screens = NSScreen::screens(nil);
++    if !screens.is_null() {
++        let count = screens.count() as usize;
++        if count > 0 {
++            let mut frames = Vec::with_capacity(count);
++            for idx in 0..count {
++                let screen = screens.objectAtIndex(idx as NSUInteger);
++                if screen.is_null() {
++                    frames.push(NSRect::new(
++                        NSPoint::new(0.0, 0.0),
++                        cocoa::foundation::NSSize::new(0.0, 0.0),
++                    ));
++                } else {
++                    frames.push(NSScreen::frame(screen));
++                }
++            }
++            let mouse_loc: NSPoint = msg_send![class!(NSEvent), mouseLocation];
++            if let Some(idx) = screen_index_for_point(mouse_loc, &frames) {
++                let screen = screens.objectAtIndex(idx as NSUInteger);
++                if !screen.is_null() {
++                    return screen;
++                }
++            }
++        }
++    }
++
++    let main_screen = NSScreen::mainScreen(nil);
++    if !main_screen.is_null() {
++        return main_screen;
++    }
++
++    if !screens.is_null() && screens.count() > 0 {
++        return screens.objectAtIndex(0);
++    }
++
++    nil
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use cocoa::foundation::NSSize;
++
++    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
++        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
++    }
++
++    #[test]
++    fn screen_index_for_point_handles_multi_monitor_negative_and_boundary_coords() {
++        let screens = [
++            // Primary monitor at (0, 0)
++            rect(0.0, 0.0, 1920.0, 1080.0),
++            // Left secondary Retina monitor with negative X
++            rect(-1512.0, 0.0, 1512.0, 982.0),
++            // Below-primary monitor with negative Y
++            rect(0.0, -982.0, 1512.0, 982.0),
++            // Above-primary monitor
++            rect(0.0, 1080.0, 2560.0, 1440.0),
++        ];
++
++        // Interior of each monitor
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(500.0, 500.0), &screens),
++            Some(0)
++        );
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(-800.0, 400.0), &screens),
++            Some(1)
++        );
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(400.0, -500.0), &screens),
++            Some(2)
++        );
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(1200.0, 1800.0), &screens),
++            Some(3)
++        );
++
++        // Shared border x == 0.0 unambiguously matches primary (half-open pass 1)
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(0.0, 500.0), &screens),
++            Some(0)
++        );
++        // Shared border y == 1080.0 unambiguously matches above-primary
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(500.0, 1080.0), &screens),
++            Some(3)
++        );
++
++        // Outer top menu-bar edge y == 982.0 on left monitor falls back to closed pass 2
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(-500.0, 982.0), &screens),
++            Some(1)
++        );
++        // Outer top edge y == 2520.0 on above monitor
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(100.0, 2520.0), &screens),
++            Some(3)
++        );
++        // Outer right edge of primary (x == 1920.0, y == 500.0)
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(1920.0, 500.0), &screens),
++            Some(0)
++        );
++
++        // Outside all screens or non-finite returns None
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(-2000.0, 100.0), &screens),
++            None
++        );
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(f64::NAN, 100.0), &screens),
++            None
++        );
++        assert_eq!(
++            screen_index_for_point(NSPoint::new(100.0, f64::INFINITY), &screens),
++            None
++        );
++    }
 +}
 diff --git a/window/src/os/macos/menu.rs b/window/src/os/macos/menu.rs
-index 338899e..e7762c0 100644
+index 338899e..4e20824 100644
 --- a/window/src/os/macos/menu.rs
 +++ b/window/src/os/macos/menu.rs
 @@ -4,7 +4,7 @@ pub use cocoa::appkit::NSEventModifierFlags;
@@ -5782,7 +6104,18 @@ index 338899e..e7762c0 100644
  use config::keyassignment::KeyAssignment;
  use objc::declare::ClassDecl;
  use objc::rc::StrongPtr;
-@@ -407,3 +407,273 @@ fn get_wrapper_class() -> &'static Class {
+@@ -212,7 +212,9 @@ impl MenuItem {
+     }
+ 
+     pub fn new_separator() -> Self {
+-        let item = unsafe { StrongPtr::new(NSMenuItem::separatorItem(nil)) };
++        // +[NSMenuItem separatorItem] returns an autoreleased (+0) instance,
++        // so we must retain it rather than taking ownership via StrongPtr::new.
++        let item = unsafe { StrongPtr::retain(NSMenuItem::separatorItem(nil)) };
+         Self { item }
+     }
+ 
+@@ -407,3 +409,314 @@ fn get_wrapper_class() -> &'static Class {
          cls.register()
      })
  }
@@ -5813,6 +6146,9 @@ index 338899e..e7762c0 100644
 +            .expect("Unable to register WezTermContextMenuTarget");
 +
 +        extern "C" fn on_select(this: &mut Object, _sel: Sel, sender: id) {
++            if sender.is_null() {
++                return;
++            }
 +            unsafe {
 +                let tag: NSInteger = msg_send![sender, tag];
 +                this.set_ivar::<NSInteger>(CONTEXT_TARGET_IVAR, tag);
@@ -5910,16 +6246,20 @@ index 338899e..e7762c0 100644
 +        let target = StrongPtr::new(target);
 +        (**target).set_ivar::<NSInteger>(CONTEXT_TARGET_IVAR, -1);
 +
-+        let menu = Menu::new_with_title("");
-+        populate_context_menu(&menu, entries, *target);
++        // Drain all autoreleased AppKit menu/item/drawing temporaries inside
++        // target's lifetime because NSMenuItem.target is unretained/weak.
++        objc::rc::autoreleasepool(|| {
++            let menu = Menu::new_with_title("");
++            populate_context_menu(&menu, entries, *target);
 +
-+        let mouse_loc: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-+        let _: BOOL = msg_send![
-+            *menu.menu,
-+            popUpMenuPositioningItem: nil
-+            atLocation: mouse_loc
-+            inView: nil
-+        ];
++            let mouse_loc: NSPoint = msg_send![class!(NSEvent), mouseLocation];
++            let _: BOOL = msg_send![
++                *menu.menu,
++                popUpMenuPositioningItem: nil
++                atLocation: mouse_loc
++                inView: nil
++            ];
++        });
 +
 +        let selected = *(**target).get_ivar::<NSInteger>(CONTEXT_TARGET_IVAR);
 +        if selected >= 0 {
@@ -5939,7 +6279,7 @@ index 338899e..e7762c0 100644
 +    initial_name: &str,
 +    color_choices: Option<(&[(String, (u8, u8, u8))], usize)>,
 +) -> Option<(String, Option<usize>)> {
-+    unsafe {
++    objc::rc::autoreleasepool(|| unsafe {
 +        let alert: id = msg_send![class!(NSAlert), alloc];
 +        let alert: id = msg_send![alert, init];
 +        let alert = StrongPtr::new(alert);
@@ -5948,7 +6288,9 @@ index 338899e..e7762c0 100644
 +        let () = msg_send![*alert, setInformativeText: *nsstring(message)];
 +        let _ok_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring(confirm_label)];
 +        let cancel_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring("Cancel")];
-+        let () = msg_send![cancel_btn, setKeyEquivalent: *nsstring("\u{1b}")];
++        if !cancel_btn.is_null() {
++            let () = msg_send![cancel_btn, setKeyEquivalent: *nsstring("\u{1b}")];
++        }
 +
 +        let has_colors = color_choices.is_some();
 +        let container_h = if has_colors { 62.0 } else { 28.0 };
@@ -6035,12 +6377,12 @@ index 338899e..e7762c0 100644
 +            }
 +        });
 +        Some((name, color_idx))
-+    }
++    })
 +}
 +
 +/// Show a native macOS confirmation dialog. Returns true if the confirm button was clicked.
 +pub fn confirm_dialog(title: &str, message: &str, confirm_label: &str) -> bool {
-+    unsafe {
++    objc::rc::autoreleasepool(|| unsafe {
 +        let alert: id = msg_send![class!(NSAlert), alloc];
 +        let alert: id = msg_send![alert, init];
 +        let alert = StrongPtr::new(alert);
@@ -6049,10 +6391,285 @@ index 338899e..e7762c0 100644
 +        let () = msg_send![*alert, setInformativeText: *nsstring(message)];
 +        let _ok_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring(confirm_label)];
 +        let cancel_btn: id = msg_send![*alert, addButtonWithTitle: *nsstring("Cancel")];
-+        let () = msg_send![cancel_btn, setKeyEquivalent: *nsstring("\u{1b}")];
++        if !cancel_btn.is_null() {
++            let () = msg_send![cancel_btn, setKeyEquivalent: *nsstring("\u{1b}")];
++        }
 +
 +        const NS_ALERT_FIRST_BUTTON_RETURN: NSInteger = 1000;
 +        let response: NSInteger = msg_send![*alert, runModal];
 +        response == NS_ALERT_FIRST_BUTTON_RETURN
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn separator_item_survives_autorelease_pool_drain() {
++        for _ in 0..32 {
++            objc::rc::autoreleasepool(|| {
++                let menu = Menu::new_with_title("Test");
++                menu.add_item(&MenuItem::new_with("First", None, ""));
++                menu.add_item(&MenuItem::new_separator());
++
++                let sub_item = MenuItem::new_with("Sub", None, "");
++                let sub_menu = Menu::new_with_title("Sub");
++                sub_menu.add_item(&MenuItem::new_separator());
++                sub_menu.add_item(&MenuItem::new_with("Nested", None, ""));
++                sub_item.set_sub_menu(&sub_menu);
++                menu.add_item(&sub_item);
++
++                // Drop the menu before the autorelease pool drains; with the old
++                // StrongPtr::new over-release bug on +[NSMenuItem separatorItem],
++                // draining the pool crashes with SIGSEGV/EXC_BAD_ACCESS.
++                drop(sub_menu);
++                drop(sub_item);
++                drop(menu);
++            });
++        }
++    }
++}
+diff --git a/window/src/os/macos/window.rs b/window/src/os/macos/window.rs
+index bab57bd..9217492 100644
+--- a/window/src/os/macos/window.rs
++++ b/window/src/os/macos/window.rs
+@@ -460,7 +460,7 @@ impl Window {
+             y,
+         } = conn.resolve_geometry(geometry);
+ 
+-        let scale_factor = (conn.default_dpi() / crate::DEFAULT_DPI) as usize;
++        let scale_factor = ((conn.default_dpi() / crate::DEFAULT_DPI) as usize).max(1);
+         let width = width / scale_factor;
+         let height = height / scale_factor;
+         let x = x.map(|x| x / scale_factor as i32);
+@@ -539,30 +539,16 @@ impl Window {
+             // its titlebar, opaque to this fixed degree.
+             // window.setAlphaValue_(0.4);
+ 
+-            // Window positioning: the first window opens up in the center of
+-            // the screen.  Subsequent windows will be offset from the position
+-            // of the prior window at the time it was created.  It's not a
+-            // perfect algorithm by any means, and doesn't take in account
+-            // windows moving and closing since the last creation, but it is
+-            // better than creating them all centered which is what we used
+-            // to do here.
++            // Window positioning: open on the active monitor (containing the mouse cursor),
++            // clamped to its visibleFrame (respecting menu bar and Dock). The first window
++            // on a screen centers cleanly; subsequent windows cascade while staying 100%
++            // inside that screen's visibleFrame.
+             thread_local! {
+                 static LAST_POSITION: RefCell<Option<NSPoint>> = RefCell::new(None);
+             }
+ 
+-            let frame = NSWindow::frame(*window);
+-            let active_screen = NSScreen::mainScreen(nil);
+-            let active_screen_frame = NSScreen::frame(active_screen);
+-
+-            fn point_in_rect(pt: NSPoint, rect: NSRect) -> bool {
+-                let rect: euclid::Rect<f64, ()> = euclid::rect(
+-                    rect.origin.x,
+-                    rect.origin.y,
+-                    rect.size.width,
+-                    rect.size.height,
+-                );
+-                rect.contains(euclid::point2(pt.x, pt.y))
+-            }
++            let has_existing_windows = !conn.windows.borrow().is_empty();
++            let active_screen = crate::os::macos::connection::active_nsscreen();
+ 
+             LAST_POSITION.with(|last_pos| {
+                 if let Some(pos) = initial_pos {
+@@ -571,27 +557,31 @@ impl Window {
+                     set_window_position(*window, pos);
+                     return;
+                 }
+-                let pos = last_pos.borrow_mut().take();
+-                let next_pos = match pos {
+-                    Some(pos) if point_in_rect(pos, active_screen_frame) => {
+-                        // Only continue the cascade if the prior point is
+-                        // still within the currently active screen
+-                        window.cascadeTopLeftFromPoint_(pos)
+-                    }
+-                    _ => {
+-                        // Otherwise, position as if it is the first time
+-                        // we're displaying on this screen
+-                        window.center();
+-                        window.cascadeTopLeftFromPoint_(frame.origin)
+-                    }
++                let prev = if has_existing_windows {
++                    last_pos.borrow_mut().take()
++                } else {
++                    last_pos.borrow_mut().take();
++                    None
+                 };
+-                last_pos.borrow_mut().replace(next_pos);
++                if !active_screen.is_null() {
++                    let visible_frame: NSRect = msg_send![active_screen, visibleFrame];
++                    let desired_frame: NSRect = msg_send![*window, frameRectForContentRect: rect];
++                    let (target_frame, next_top_left) =
++                        place_window_in_visible_frame(desired_frame.size, visible_frame, prev);
++                    window.setFrame_display_(target_frame, NO);
++                    last_pos.borrow_mut().replace(next_top_left);
++                } else {
++                    window.center();
++                }
+             });
+ 
+             window.setTitle_(*nsstring(&name));
+             window.setAcceptsMouseMovedEvents_(YES);
+ 
+-            let view = WindowView::init_with_frame(&inner, rect)?;
++            let content_rect =
++                NSWindow::contentRectForFrameRect_(*window, NSWindow::frame(*window));
++            let view_rect = NSRect::new(NSPoint::new(0., 0.), content_rect.size);
++            let view = WindowView::init_with_frame(&inner, view_rect)?;
+             view.setAutoresizingMask_(NSViewHeightSizable | NSViewWidthSizable);
+ 
+             let () = msg_send![
+@@ -625,9 +615,13 @@ impl Window {
+             let width = backing_frame.size.width;
+             let height = backing_frame.size.height;
+ 
++            let backing_scale = if frame.size.width > 0.0 {
++                backing_frame.size.width / frame.size.width
++            } else {
++                1.0
++            };
+             let dpi = dpi_for_window_screen(*window, &config)
+-                .unwrap_or(crate::DEFAULT_DPI * (backing_frame.size.width / frame.size.width))
+-                as usize;
++                .unwrap_or(crate::DEFAULT_DPI * backing_scale) as usize;
+ 
+             let weak_window = window.weak();
+             let window_handle = Window {
+@@ -1895,7 +1889,10 @@ fn dpi_for_window_screen(ns_window: *mut Object, config: &ConfigHandle) -> Optio
+         return config.dpi;
+     }
+ 
+-    let screen = unsafe { msg_send![ns_window, screen] };
++    let screen: id = unsafe { msg_send![ns_window, screen] };
++    if screen.is_null() {
++        return config.dpi;
++    }
+     let info = crate::os::macos::connection::nsscreen_to_screen_info(screen);
+ 
+     config.dpi_by_screen.get(&info.name).copied()
+@@ -3487,3 +3484,117 @@ impl WindowView {
+         cls.register()
+     }
+ }
++
++const CASCADE_STEP_X: f64 = 24.0;
++const CASCADE_STEP_Y: f64 = 24.0;
++
++/// Compute a window's target outer frame inside `visible` (AppKit points,
++/// bottom-left origin, Y upward; works identically for negative/offset origins).
++/// Clamps size to `visible.size`, cascades `(+24, -24)` from `last_top_left`
++/// if it stays 100% inside `visible`, otherwise centers in `visible`.
++/// Returns `(target_frame, new_top_left)`.
++fn place_window_in_visible_frame(
++    desired_size: NSSize,
++    visible: NSRect,
++    last_top_left: Option<NSPoint>,
++) -> (NSRect, NSPoint) {
++    let max_width = visible.size.width.max(1.0);
++    let max_height = visible.size.height.max(1.0);
++    let width = desired_size.width.min(max_width).max(1.0);
++    let height = desired_size.height.min(max_height).max(1.0);
++    let centered_x = visible.origin.x + ((visible.size.width - width) / 2.0).floor().max(0.0);
++    let centered_y = visible.origin.y + ((visible.size.height - height) / 2.0).floor().max(0.0);
++
++    let (origin_x, origin_y) = match last_top_left {
++        Some(prev_tl)
++            if prev_tl.x >= visible.origin.x
++                && prev_tl.x <= visible.origin.x + visible.size.width
++                && prev_tl.y >= visible.origin.y
++                && prev_tl.y <= visible.origin.y + visible.size.height =>
++        {
++            let cand_x = prev_tl.x + CASCADE_STEP_X;
++            let cand_y = prev_tl.y - CASCADE_STEP_Y - height;
++            let fits_x = cand_x >= visible.origin.x
++                && cand_x + width <= visible.origin.x + visible.size.width;
++            let fits_y = cand_y >= visible.origin.y
++                && cand_y + height <= visible.origin.y + visible.size.height;
++            if fits_x && fits_y {
++                (cand_x, cand_y)
++            } else {
++                (centered_x, centered_y)
++            }
++        }
++        _ => (centered_x, centered_y),
++    };
++
++    let frame = NSRect::new(NSPoint::new(origin_x, origin_y), NSSize::new(width, height));
++    let top_left = NSPoint::new(origin_x, origin_y + height);
++    (frame, top_left)
++}
++
++#[cfg(test)]
++mod placement_tests {
++    use super::*;
++
++    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
++        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
++    }
++
++    #[test]
++    fn centers_clamps_cascades_and_switches_monitors_with_negative_origins() {
++        let retina_left = rect(-1512.0, 0.0, 1512.0, 949.0);
++        let external_primary = rect(0.0, 0.0, 1920.0, 1055.0);
++
++        // 1. Center normal window on negative-origin Retina visibleFrame
++        let (f1, tl1) = place_window_in_visible_frame(NSSize::new(800.0, 632.0), retina_left, None);
++        assert_eq!(f1.origin.x, -1156.0);
++        assert_eq!(f1.origin.y, 158.0);
++        assert_eq!(f1.size.width, 800.0);
++        assert_eq!(f1.size.height, 632.0);
++        assert_eq!(tl1.x, -1156.0);
++        assert_eq!(tl1.y, 790.0);
++
++        // 2. Cascade second window (+24, -24) staying 100% inside Retina visibleFrame
++        let (f2, tl2) =
++            place_window_in_visible_frame(NSSize::new(800.0, 632.0), retina_left, Some(tl1));
++        assert_eq!(f2.origin.x, -1132.0);
++        assert_eq!(f2.origin.y, 134.0);
++        assert_eq!(tl2.x, -1132.0);
++        assert_eq!(tl2.y, 766.0);
++
++        // 3. Clamp oversized ultrawide window to Retina visibleFrame
++        let (f_clamped, tl_clamped) =
++            place_window_in_visible_frame(NSSize::new(3815.0, 1037.0), retina_left, None);
++        assert_eq!(f_clamped.origin.x, -1512.0);
++        assert_eq!(f_clamped.origin.y, 0.0);
++        assert_eq!(f_clamped.size.width, 1512.0);
++        assert_eq!(f_clamped.size.height, 949.0);
++
++        // 4. Full-size window cascading wraps cleanly back to visibleFrame origin
++        let (f_clamped2, _) = place_window_in_visible_frame(
++            NSSize::new(3815.0, 1037.0),
++            retina_left,
++            Some(tl_clamped),
++        );
++        assert_eq!(f_clamped2.origin.x, -1512.0);
++        assert_eq!(f_clamped2.origin.y, 0.0);
++
++        // 5. Cascade hitting bottom/right edge wraps back to center
++        let near_edge_tl = NSPoint::new(-720.0, 640.0);
++        let (f_wrap, _) = place_window_in_visible_frame(
++            NSSize::new(800.0, 632.0),
++            retina_left,
++            Some(near_edge_tl),
++        );
++        assert_eq!(f_wrap.origin.x, -1156.0);
++        assert_eq!(f_wrap.origin.y, 158.0);
++
++        // 6. Switching to another monitor resets placement to centered on the new screen
++        let (f_other, _) =
++            place_window_in_visible_frame(NSSize::new(800.0, 632.0), external_primary, Some(tl2));
++        assert_eq!(f_other.origin.x, 560.0);
++        assert_eq!(f_other.origin.y, 211.0);
++        assert_eq!(f_other.size.width, 800.0);
++        assert_eq!(f_other.size.height, 632.0);
 +    }
 +}

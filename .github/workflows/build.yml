@@ -176,14 +176,16 @@ jobs:
           fi
           echo "Cargo test args: ${CARGO_ARGS[*]}"
 
-          # Compile mux and wezterm-gui test harnesses together in one invocation so
+          # Compile mux, window, and wezterm-gui test harnesses together in one invocation so
           # Cargo unifies features identically to cargo build (avoiding 77-crate rebuild).
-          cargo test "${CARGO_ARGS[@]}" --no-run -p mux -p wezterm-gui --message-format=json > test-artifacts.json
+          cargo test "${CARGO_ARGS[@]}" --no-run -p mux -p window -p wezterm-gui --message-format=json > test-artifacts.json
           MUX_BIN=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .target.name=="mux" and .executable!=null) | .executable' test-artifacts.json | tail -n1)
+          WIN_BIN=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .target.name=="window" and .executable!=null) | .executable' test-artifacts.json | tail -n1)
           GUI_BIN=$(jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .target.name=="wezterm-gui" and .executable!=null) | .executable' test-artifacts.json | tail -n1)
           rm -f test-artifacts.json
 
           test -x "$MUX_BIN"
+          test -x "$WIN_BIN"
           test -x "$GUI_BIN"
 
           run_suite() {
@@ -205,6 +207,7 @@ jobs:
           }
 
           CARGO_MANIFEST_DIR="$PWD/mux" run_suite "mux" "$MUX_BIN"
+          CARGO_MANIFEST_DIR="$PWD/window" run_suite "window os::macos" "$WIN_BIN" os::macos::
           CARGO_MANIFEST_DIR="$PWD/wezterm-gui" run_suite "wezterm-gui session::tests" "$GUI_BIN" session::tests
           CARGO_MANIFEST_DIR="$PWD/wezterm-gui" run_suite "wezterm-gui tab_groups::tests" "$GUI_BIN" tab_groups::tests
 
