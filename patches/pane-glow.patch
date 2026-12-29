@@ -3340,10 +3340,10 @@ index 0bf46f4..ad72e4a 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..a3f72c1
+index 0000000..10e2d20
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,2424 @@
+@@ -0,0 +1,2425 @@
 +#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
@@ -5127,7 +5127,7 @@ index 0000000..a3f72c1
 +
 +    let (can_move_left, can_move_right) = {
 +        let mux = Mux::get();
-+        match mux.get_window(window_id) {
++        let can_move = match mux.get_window(window_id) {
 +            Some(win) => {
 +                let ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
 +                let pinned = pinned_count_for_tabs(&ids);
@@ -5137,7 +5137,8 @@ index 0000000..a3f72c1
 +                }
 +            }
 +            None => (false, false),
-+        }
++        };
++        can_move
 +    };
 +
 +    if include_new_tab_in_group {
