@@ -96,6 +96,26 @@ jobs:
         working-directory: wezterm
         run: |
           set -euo pipefail
+          # Normalize mtimes of clean upstream files to the upstream commit timestamp
+          # BEFORE applying our patch so untouched upstream crates remain cache hits
+          # across fresh clones while patched files keep fresh current timestamps.
+          UPSTREAM_TS=$(git show -s --format=%ct HEAD)
+          python3 - "$UPSTREAM_TS" <<'PY'
+          import os, sys
+
+          ts = int(sys.argv[1])
+          count = 0
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "target")]
+              for name in files:
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      continue
+                  os.utime(path, (ts, ts))
+                  count += 1
+          print(f"Normalized {count} clean upstream files to timestamp {ts}")
+          PY
+
           git apply --check ../patch-repo/patches/pane-glow.patch
           git apply ../patch-repo/patches/pane-glow.patch
           cp ../patch-repo/assets/wezterm-glow.png assets/icon/terminal.png
@@ -123,27 +143,15 @@ jobs:
           # workspace-crate caches cleanly on upstream bumps while keeping exact hits on patch edits.
           printf '\n# upstream-sha: %s\n' "${{ steps.calc.outputs.upstream_sha }}" >> .cargo/config.toml
 
-          # Assign deterministic content-hashed past nanosecond mtimes so Cargo fingerprints
-          # match cached workspace crates across fresh clones while rebuilding any changed file.
-          python3 - <<'PY'
-          import hashlib
-          import os
+          # Pin upstream-derived metadata files (.tag, .cargo/config.toml) to UPSTREAM_TS
+          # so wezterm-version does not force-rebuild untouched upstream crates.
+          python3 - "$UPSTREAM_TS" <<'PY'
+          import os, sys
 
-          count = 0
-          for root, dirs, files in os.walk("."):
-              dirs[:] = [d for d in dirs if d not in (".git", "target")]
-              for name in files:
-                  path = os.path.join(root, name)
-                  if os.path.islink(path):
-                      continue
-                  with open(path, "rb") as f:
-                      h = hashlib.blake2b(f.read(), digest_size=16).digest()
-                  sec = 1600000000 + (int.from_bytes(h[:8], "little") % 100_000_000)
-                  nsec = int.from_bytes(h[8:], "little") % 1_000_000_000
-                  ts_ns = sec * 1_000_000_000 + nsec
-                  os.utime(path, ns=(ts_ns, ts_ns))
-                  count += 1
-          print(f"Normalized deterministic mtimes on {count} files")
+          ts = int(sys.argv[1])
+          for path in (".tag", ".cargo/config.toml"):
+              if os.path.exists(path):
+                  os.utime(path, (ts, ts))
           PY
 
           git status --short
@@ -163,7 +171,56 @@ jobs:
         working-directory: wezterm
         run: |
           set -euo pipefail
-          cargo build --release --locked -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
+          CARGO_ARGS=(--release --locked)
+          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ]; then
+            CARGO_ARGS+=(--offline)
+          fi
+
+          # Explicitly clean cached release/test artifacts for every workspace crate
+          # touched by pane-glow.patch (and assets/) so Cargo NEVER ships a stale
+          # cached binary when patched source files change, while keeping untouched
+          # upstream crates and external dependencies 100% cached.
+          TOUCHED_PKGS=$(python3 - <<'PY'
+          import pathlib, re, subprocess
+
+          out = subprocess.check_output(["git", "status", "--porcelain"], text=True)
+          pkgs = set()
+          for line in out.splitlines():
+              if not line.strip():
+                  continue
+              rel = line[3:].strip()
+              if " -> " in rel:
+                  rel = rel.split(" -> ", 1)[1]
+              if rel in (".cargo/config.toml", ".tag", "Cargo.lock"):
+                  continue
+              if rel.startswith("assets/"):
+                  pkgs.add("wezterm-gui")
+                  continue
+              p = pathlib.Path(rel)
+              for parent in [p.parent, *p.parent.parents]:
+                  cargo_toml = parent / "Cargo.toml"
+                  if cargo_toml.is_file():
+                      m = re.search(
+                          r'(?ms)^\[package\].*?^\s*name\s*=\s*"([^"]+)"',
+                          cargo_toml.read_text(encoding="utf-8"),
+                      )
+                      if m:
+                          pkgs.add(m.group(1))
+                      break
+          for pkg in sorted(pkgs):
+              print(pkg)
+          PY
+          )
+          if [ -n "$TOUCHED_PKGS" ]; then
+            CLEAN_ARGS=("${CARGO_ARGS[@]}")
+            for pkg in $TOUCHED_PKGS; do
+              CLEAN_ARGS+=(-p "$pkg")
+            done
+            echo "Cleaning cached artifacts for patched crates: $TOUCHED_PKGS"
+            cargo clean "${CLEAN_ARGS[@]}"
+          fi
+
+          cargo build "${CARGO_ARGS[@]}" -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
 
       - name: Run unit tests for patched modules
         if: steps.calc.outputs.should_build == 'true'
