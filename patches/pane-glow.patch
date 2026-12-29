@@ -487,6 +487,210 @@ index e100bdb..0e6da81 100644
 +        }
 +    }
  }
+diff --git a/mux/src/window.rs b/mux/src/window.rs
+index 5d096ee..217e65d 100644
+--- a/mux/src/window.rs
++++ b/mux/src/window.rs
+@@ -242,6 +242,51 @@ impl Window {
+         self.invalidate();
+     }
+ 
++    /// Atomically reorder this window's tabs according to `new_order`, where
++    /// `new_order[dst] = old_src_idx`. Preserves the active tab by `TabId`
++    /// without firing spurious `focus_changed(false)` notifications or removing
++    /// and re-inserting tabs one by one. Returns `true` if the order changed.
++    pub fn reorder_tabs(&mut self, new_order: &[usize]) -> bool {
++        let len = self.tabs.len();
++        if len <= 1 || new_order.len() != len {
++            return false;
++        }
++        let mut seen = vec![false; len];
++        let mut changed = false;
++        for (dst, &src) in new_order.iter().enumerate() {
++            if src >= len || seen[src] {
++                return false;
++            }
++            seen[src] = true;
++            if src != dst {
++                changed = true;
++            }
++        }
++        if !changed {
++            return false;
++        }
++
++        let active_tab_id = self.get_active_tab().map(|t| t.tab_id());
++        let old_tabs = std::mem::take(&mut self.tabs);
++        let mut slots: Vec<Option<Arc<Tab>>> = old_tabs.into_iter().map(Some).collect();
++        let mut reordered = Vec::with_capacity(len);
++        for &src in new_order {
++            reordered.push(slots[src].take().expect("validated bijection"));
++        }
++        self.tabs = reordered;
++
++        if let Some(active_id) = active_tab_id {
++            if let Some(new_active_idx) = self.get_tab_idx_for_id(active_id) {
++                self.active_tab_idx = new_active_idx;
++            }
++        } else if self.active_tab_idx >= len {
++            self.active_tab_idx = len - 1;
++        }
++
++        self.invalidate();
++        true
++    }
++
+     /// Iterate over tabs in this window.
+     pub fn iter_tabs(&self) -> impl Iterator<Item = &Arc<Tab>> {
+         self.tabs.iter()
+@@ -301,21 +346,42 @@ impl Window {
+ mod tests {
+     use super::*;
+     use crate::MuxNotification;
+-    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use std::sync::{Mutex, MutexGuard};
+ 
+-    struct MuxGuard;
++    static TEST_MUX_LOCK: Mutex<()> = Mutex::new(());
+ 
+-    impl Drop for MuxGuard {
++    struct MuxShutdownOnDrop;
++
++    impl Drop for MuxShutdownOnDrop {
+         fn drop(&mut self) {
+             Mux::shutdown();
+         }
+     }
+ 
++    struct MuxGuard<'a> {
++        _shutdown: MuxShutdownOnDrop,
++        _lock: MutexGuard<'a, ()>,
++    }
++
++    impl MuxGuard<'static> {
++        fn setup() -> (Arc<Mux>, Self) {
++            let lock = TEST_MUX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++            let mux = Arc::new(Mux::new(None));
++            Mux::set_mux(&mux);
++            (
++                mux,
++                Self {
++                    _shutdown: MuxShutdownOnDrop,
++                    _lock: lock,
++                },
++            )
++        }
++    }
++
+     #[test]
+     fn removing_active_tab_by_id_invalidates_window() {
+-        let mux = Arc::new(Mux::new(None));
+-        Mux::set_mux(&mux);
+-        let _guard = MuxGuard;
++        let (mux, _guard) = MuxGuard::setup();
+ 
+         let size = wezterm_term::TerminalSize {
+             rows: 24,
+@@ -348,4 +414,98 @@ mod tests {
+ 
+         assert!(invalidated.load(Ordering::Relaxed));
+     }
++
++    #[test]
++    fn reorder_tabs_preserves_active_tab_and_emits_single_invalidation() {
++        let (mux, _guard) = MuxGuard::setup();
++
++        let size = wezterm_term::TerminalSize {
++            rows: 24,
++            cols: 80,
++            pixel_width: 800,
++            pixel_height: 600,
++            dpi: 96,
++        };
++        let mut window = Window::new(Some("test".to_string()), None);
++        let t0 = Arc::new(Tab::new(&size));
++        let t1 = Arc::new(Tab::new(&size));
++        let t2 = Arc::new(Tab::new(&size));
++        let t3 = Arc::new(Tab::new(&size));
++        for t in [&t0, &t1, &t2, &t3] {
++            window.push_tab(t);
++        }
++        window.remember_and_set_active_tab_idx(1);
++        assert_eq!(window.get_active_tab().unwrap().tab_id(), t1.tab_id());
++        assert_eq!(window.get_last_active_tab_idx(), Some(0));
++
++        let invalidations = Arc::new(AtomicUsize::new(0));
++        let invalidations_sub = Arc::clone(&invalidations);
++        let window_id = window.window_id();
++        mux.subscribe(move |notif| {
++            if matches!(
++                notif,
++                MuxNotification::WindowInvalidated(id) if id == window_id
++            ) {
++                invalidations_sub.fetch_add(1, Ordering::Relaxed);
++            }
++            true
++        });
++
++        // Move [t2, t0, t1, t3] -> active t1 moves from idx 1 to idx 2, last_active t0 moves to idx 1
++        assert!(window.reorder_tabs(&[2, 0, 1, 3]));
++        let ids: Vec<TabId> = window.iter_tabs().map(|t| t.tab_id()).collect();
++        assert_eq!(
++            ids,
++            vec![t2.tab_id(), t0.tab_id(), t1.tab_id(), t3.tab_id()]
++        );
++        assert_eq!(window.get_active_tab_idx(), 2);
++        assert_eq!(window.get_active_tab().unwrap().tab_id(), t1.tab_id());
++        assert_eq!(window.get_last_active_tab_idx(), Some(1));
++        assert_eq!(invalidations.load(Ordering::Relaxed), 1);
++    }
++
++    #[test]
++    fn reorder_tabs_rejects_invalid_and_identity_permutations() {
++        let (mux, _guard) = MuxGuard::setup();
++
++        let size = wezterm_term::TerminalSize {
++            rows: 24,
++            cols: 80,
++            pixel_width: 800,
++            pixel_height: 600,
++            dpi: 96,
++        };
++        let mut window = Window::new(Some("test".to_string()), None);
++        let t0 = Arc::new(Tab::new(&size));
++        let t1 = Arc::new(Tab::new(&size));
++        let t2 = Arc::new(Tab::new(&size));
++        for t in [&t0, &t1, &t2] {
++            window.push_tab(t);
++        }
++        window.remember_and_set_active_tab_idx(2);
++
++        let invalidations = Arc::new(AtomicUsize::new(0));
++        let invalidations_sub = Arc::clone(&invalidations);
++        let window_id = window.window_id();
++        mux.subscribe(move |notif| {
++            if matches!(
++                notif,
++                MuxNotification::WindowInvalidated(id) if id == window_id
++            ) {
++                invalidations_sub.fetch_add(1, Ordering::Relaxed);
++            }
++            true
++        });
++
++        assert!(!window.reorder_tabs(&[0, 1, 2])); // identity
++        assert!(!window.reorder_tabs(&[0, 0, 1])); // duplicate
++        assert!(!window.reorder_tabs(&[0, 1, 3])); // out of bounds
++        assert!(!window.reorder_tabs(&[0, 1])); // wrong length
++        assert!(!window.reorder_tabs(&[0, 1, 2, 3])); // wrong length
++
++        let ids: Vec<TabId> = window.iter_tabs().map(|t| t.tab_id()).collect();
++        assert_eq!(ids, vec![t0.tab_id(), t1.tab_id(), t2.tab_id()]);
++        assert_eq!(window.get_active_tab_idx(), 2);
++        assert_eq!(invalidations.load(Ordering::Relaxed), 0);
++    }
+ }
 diff --git a/wezterm-gui/Cargo.toml b/wezterm-gui/Cargo.toml
 index 1f1c91b..dfce81a 100644
 --- a/wezterm-gui/Cargo.toml
@@ -582,10 +786,10 @@ index 17d6488..6c4079a 100644
              con.terminate_message_loop();
 diff --git a/wezterm-gui/src/session.rs b/wezterm-gui/src/session.rs
 new file mode 100644
-index 0000000..b11ac37
+index 0000000..e289ed7
 --- /dev/null
 +++ b/wezterm-gui/src/session.rs
-@@ -0,0 +1,1587 @@
+@@ -0,0 +1,1593 @@
 +use anyhow::{anyhow, Context};
 +use chrono::Utc;
 +use mux::domain::Domain;
@@ -2010,8 +2214,10 @@ index 0000000..b11ac37
 +        let builder = mux.new_empty_window(Some(saved_win.workspace.clone()), None);
 +        let window_id = *builder;
 +        let mut added_tabs = 0usize;
-+        let mut restored_groups: Vec<(mux::tab::TabId, Option<crate::termwindow::tab_groups::SavedTabGroup>)> =
-+            Vec::new();
++        let mut restored_groups: Vec<(
++            mux::tab::TabId,
++            Option<crate::termwindow::tab_groups::SavedTabGroup>,
++        )> = Vec::new();
 +
 +        for saved_tab in &saved_win.tabs {
 +            match restore_single_tab(
@@ -2042,7 +2248,11 @@ index 0000000..b11ac37
 +                }
 +                let active_idx = saved_win.active_tab_idx.min(added_tabs.saturating_sub(1));
 +                win.set_active_tab_idx_without_saving(active_idx);
++                if let Some(active_tab) = win.get_tab_at_idx(active_idx) {
++                    crate::termwindow::tab_groups::expand_group_for_tab(active_tab.tab_id());
++                }
 +            }
++            crate::termwindow::tab_groups::normalize_window_groups(window_id, 0);
 +            restored_any = true;
 +            // Dropping builder notifies WindowCreated now that all tabs are ready
 +            drop(builder);
@@ -2233,14 +2443,14 @@ index 28b9db9..122e5f5 100644
          }
      };
 diff --git a/wezterm-gui/src/tabbar.rs b/wezterm-gui/src/tabbar.rs
-index 2fc9bf9..dff99ff 100644
+index 2fc9bf9..b680c3e 100644
 --- a/wezterm-gui/src/tabbar.rs
 +++ b/wezterm-gui/src/tabbar.rs
 @@ -2,10 +2,11 @@ use crate::termwindow::{PaneInformation, TabInformation, UIItem, UIItemType};
  use config::{ConfigHandle, TabBarColors};
  use finl_unicode::grapheme_clusters::Graphemes;
  use mlua::FromLua;
-+use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
  use std::sync::LazyLock;
  use std::time::{Duration, Instant};
 -use termwiz::cell::{unicode_column_width, Cell, CellAttributes};
@@ -2309,7 +2519,7 @@ index 2fc9bf9..dff99ff 100644
      pub fn next_progress_frame_due(&self) -> Option<Instant> {
          self.next_progress_frame_due
      }
-@@ -467,6 +484,54 @@ impl TabBarState {
+@@ -467,6 +484,51 @@ impl TabBarState {
  
          let mut active_tab_no = 0;
  
@@ -2332,21 +2542,18 @@ index 2fc9bf9..dff99ff 100644
 +            .iter()
 +            .enumerate()
 +            .map(|(i, tab)| {
-+                !tab.is_active
-+                    && tab_groups[i]
-+                        .as_ref()
-+                        .map(|g| g.collapsed)
-+                        .unwrap_or(false)
++                !tab.is_active && tab_groups[i].as_ref().map(|g| g.collapsed).unwrap_or(false)
 +            })
 +            .collect();
 +
 +        let mut total_chip_cells = 0usize;
 +        if config.show_tabs_in_tab_bar {
 +            let mut prev_gid: Option<u64> = None;
++            let mut seen_groups: HashSet<u64> = HashSet::new();
 +            for g_opt in &tab_groups {
 +                let gid = g_opt.as_ref().map(|g| g.id);
 +                if let Some(g) = g_opt {
-+                    if prev_gid != Some(g.id) {
++                    if prev_gid != Some(g.id) && seen_groups.insert(g.id) {
 +                        let count = group_member_counts.get(&g.id).copied().unwrap_or(1);
 +                        let chip_text = if g.collapsed {
 +                            format!(" {} · {} ", g.name, count)
@@ -2364,7 +2571,7 @@ index 2fc9bf9..dff99ff 100644
          let tab_titles: Vec<TitleText> = if config.show_tabs_in_tab_bar {
              tab_info
                  .iter()
-@@ -487,24 +552,35 @@ impl TabBarState {
+@@ -487,24 +549,35 @@ impl TabBarState {
          } else {
              vec![]
          };
@@ -2413,57 +2620,64 @@ index 2fc9bf9..dff99ff 100644
          let mut has_indeterminate_progress = false;
  
          let black_cell = Cell::blank_with_attrs(
-@@ -543,7 +619,61 @@ impl TabBarState {
+@@ -543,7 +616,68 @@ impl TabBarState {
              line.append_line(left_status_line, SEQ_ZERO);
          }
  
 +        let mut current_group_id: Option<u64> = None;
++        let mut active_group_span: Option<u64> = None;
++        let mut seen_groups: HashSet<u64> = HashSet::new();
          for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
 +            let tab_group = tab_groups.get(tab_idx).and_then(|g| g.as_ref());
 +            let tab_gid = tab_group.map(|g| g.id);
 +
-+            // Emit a Chrome-style colored group pill when entering a tab group
-+            if let Some(group) = tab_group {
-+                if current_group_id != Some(group.id) {
-+                    let count = group_member_counts.get(&group.id).copied().unwrap_or(1);
-+                    let chip_text = if group.collapsed {
-+                        format!(" {} · {} ", group.name, count)
-+                    } else {
-+                        format!(" {} ", group.name)
-+                    };
-+                    let cap_cells = if config.use_fancy_tab_bar { 0 } else { 2 };
-+                    let chip_width = unicode_column_width(&chip_text, None) + cap_cells;
-+                    let chip_hover = is_tab_hover(mouse_x, x, chip_width);
-+                    let chip_rgb = if chip_hover {
-+                        group.color.hover_rgb()
-+                    } else {
-+                        group.color.rgb()
-+                    };
-+                    let chip_line = build_group_chip_line(
-+                        &chip_text,
-+                        chip_rgb,
-+                        *colors.background(),
-+                        config.use_fancy_tab_bar,
-+                    );
-+                    let width = chip_line.len();
-+                    let chip_start = x;
++            // Emit a Chrome-style colored group pill when entering a tab group,
++            // guarding defensively against duplicate chips if groups were ever split.
++            if tab_gid != current_group_id {
++                active_group_span = None;
++                if let Some(group) = tab_group {
++                    if seen_groups.insert(group.id) {
++                        let count = group_member_counts.get(&group.id).copied().unwrap_or(1);
++                        let chip_text = if group.collapsed {
++                            format!(" {} · {} ", group.name, count)
++                        } else {
++                            format!(" {} ", group.name)
++                        };
++                        let cap_cells = if config.use_fancy_tab_bar { 0 } else { 2 };
++                        let chip_width = unicode_column_width(&chip_text, None) + cap_cells;
++                        let chip_hover = is_tab_hover(mouse_x, x, chip_width);
++                        let chip_rgb = if chip_hover {
++                            group.color.hover_rgb()
++                        } else {
++                            group.color.rgb()
++                        };
++                        let chip_line = build_group_chip_line(
++                            &chip_text,
++                            chip_rgb,
++                            *colors.background(),
++                            config.use_fancy_tab_bar,
++                        );
++                        let width = chip_line.len();
++                        let chip_start = x;
 +
-+                    items.push(TabEntry {
-+                        item: TabBarItem::TabGroup { group_id: group.id },
-+                        title: chip_line.clone(),
-+                        x: chip_start,
-+                        width,
-+                    });
-+                    line.append_line(chip_line, SEQ_ZERO);
-+                    x += width;
++                        items.push(TabEntry {
++                            item: TabBarItem::TabGroup { group_id: group.id },
++                            title: chip_line.clone(),
++                            x: chip_start,
++                            width,
++                        });
++                        line.append_line(chip_line, SEQ_ZERO);
++                        x += width;
 +
-+                    group_spans.push(TabGroupSpan {
-+                        group_id: group.id,
-+                        start_x: chip_start,
-+                        end_x: x,
-+                        rgb: group.color.rgb(),
-+                        collapsed: group.collapsed,
-+                    });
++                        group_spans.push(TabGroupSpan {
++                            group_id: group.id,
++                            start_x: chip_start,
++                            end_x: x,
++                            rgb: group.color.rgb(),
++                            collapsed: group.collapsed,
++                        });
++                        active_group_span = Some(group.id);
++                    }
 +                }
 +            }
 +            current_group_id = tab_gid;
@@ -2475,20 +2689,20 @@ index 2fc9bf9..dff99ff 100644
              let tab_title_len = tab_title.len.min(tab_width_max);
              let active = tab_idx == active_tab_no;
              let hover = !active && is_tab_hover(mouse_x, x, tab_title_len);
-@@ -597,6 +727,12 @@ impl TabBarState {
+@@ -597,6 +731,12 @@ impl TabBarState {
  
              line.append_line(tab_line, SEQ_ZERO);
              x += width;
 +
-+            if let (Some(gid), Some(span)) = (tab_gid, group_spans.last_mut()) {
-+                if span.group_id == gid {
++            if let (Some(gid), Some(span)) = (active_group_span, group_spans.last_mut()) {
++                if tab_gid == Some(gid) && span.group_id == gid {
 +                    span.end_x = x;
 +                }
 +            }
          }
  
          // New tab button
-@@ -699,6 +835,7 @@ impl TabBarState {
+@@ -699,6 +839,7 @@ impl TabBarState {
          Self {
              line,
              items,
@@ -2496,7 +2710,7 @@ index 2fc9bf9..dff99ff 100644
              next_progress_frame_due: has_indeterminate_progress.then(next_spinner_frame_due),
          }
      }
-@@ -824,3 +961,41 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
+@@ -824,3 +965,41 @@ pub fn parse_status_text(text: &str, default_cell: CellAttributes) -> Line {
      flush_print(&mut print_buffer, &mut cells, &pen);
      Line::from_cells(cells, SEQ_ZERO)
  }
@@ -2539,7 +2753,7 @@ index 2fc9bf9..dff99ff 100644
 +    Line::from_cells(cells, SEQ_ZERO)
 +}
 diff --git a/wezterm-gui/src/termwindow/mod.rs b/wezterm-gui/src/termwindow/mod.rs
-index 8111e74..4498fb1 100644
+index 8111e74..cc83600 100644
 --- a/wezterm-gui/src/termwindow/mod.rs
 +++ b/wezterm-gui/src/termwindow/mod.rs
 @@ -83,6 +83,7 @@ pub mod render;
@@ -2575,15 +2789,17 @@ index 8111e74..4498fb1 100644
                      mux.kill_window(self.mux_window_id);
                      window.close();
                      front_end().forget_known_window(window);
-@@ -537,6 +542,7 @@ impl TermWindow {
+@@ -537,6 +542,9 @@ impl TermWindow {
              self.current_mouse_buttons.clear();
              self.current_mouse_capture = None;
              self.is_click_to_focus_window = false;
-+            self.tab_drag = None;
++            if self.tab_drag.take().is_some() {
++                window.set_cursor(Some(CursorIcon::Default));
++            }
  
              for state in self.pane_state.borrow_mut().values_mut() {
                  state.mouse_terminal_coords.take();
-@@ -788,6 +794,7 @@ impl TermWindow {
+@@ -788,6 +796,7 @@ impl TermWindow {
              semantic_zones: HashMap::new(),
              ui_items: vec![],
              dragging: None,
@@ -2591,7 +2807,7 @@ index 8111e74..4498fb1 100644
              last_ui_item: None,
              is_click_to_focus_window: false,
              key_table_state: KeyTableState::default(),
-@@ -858,7 +865,7 @@ impl TermWindow {
+@@ -858,7 +867,7 @@ impl TermWindow {
              let mut myself = tw.borrow_mut();
              let webgpu = match config.front_end {
                  FrontEndSelection::WebGpu => Some(Rc::new(
@@ -2600,7 +2816,16 @@ index 8111e74..4498fb1 100644
                  )),
                  _ => None,
              };
-@@ -2194,6 +2201,9 @@ impl TermWindow {
+@@ -1991,7 +2000,7 @@ impl TermWindow {
+ 
+         let new_tab_bar = TabBarState::new(
+             self.dimensions.pixel_width / self.render_metrics.cell_size.width as usize,
+-            if hovering_in_tab_bar {
++            if hovering_in_tab_bar && self.tab_drag.is_none() {
+                 Some(self.last_mouse_coords.0)
+             } else {
+                 None
+@@ -2194,6 +2203,9 @@ impl TermWindow {
          };
  
          if tab_idx < max {
@@ -2610,7 +2835,56 @@ index 8111e74..4498fb1 100644
              window.remember_and_set_active_tab_idx(tab_idx);
  
              drop(window);
-@@ -2803,6 +2813,7 @@ impl TermWindow {
+@@ -2253,22 +2265,37 @@ impl TermWindow {
+ 
+     fn move_tab(&mut self, tab_idx: usize) -> anyhow::Result<()> {
+         let mux = Mux::get();
+-        let mut window = mux
+-            .get_window_mut(self.mux_window_id)
+-            .ok_or_else(|| anyhow!("no such window"))?;
++        let (initial_ids, active_tab_idx) = {
++            let window = mux
++                .get_window(self.mux_window_id)
++                .ok_or_else(|| anyhow!("no such window"))?;
+ 
+-        let max = window.count_tabs();
+-        ensure!(max > 0, "no more tabs");
++            let max = window.count_tabs();
++            ensure!(max > 0, "no more tabs");
++            ensure!(tab_idx < max, "cannot move a tab out of range");
+ 
+-        let active_tab_idx = window.get_active_tab_idx();
++            let ids: Vec<TabId> = window.iter_tabs().map(|t| t.tab_id()).collect();
++            (ids, window.get_active_tab_idx())
++        };
+ 
+-        ensure!(tab_idx < max, "cannot move a tab out of range");
++        let pinned_before = tab_groups::pinned_count_for_tabs(&initial_ids);
++        tab_groups::move_tab_preserving_groups(
++            self.mux_window_id,
++            active_tab_idx,
++            tab_idx,
++            pinned_before,
++        );
+ 
+-        let tab = window.remove_tab_idx(active_tab_idx);
+-        window.insert_tab_at_idx(tab_idx, &tab);
+-        window.set_active_tab_idx_without_saving(tab_idx);
++        // Re-query pinned prefix after the move (e.g. wezterm-pin-tab marks a tab
++        // pinned before calling MoveTab) so pinned tabs are never left in a group
++        // and all remaining groups stay strictly contiguous.
++        let post_ids: Vec<TabId> = mux
++            .get_window(self.mux_window_id)
++            .map(|w| w.iter_tabs().map(|t| t.tab_id()).collect())
++            .unwrap_or_default();
++        let pinned_after = tab_groups::pinned_count_for_tabs(&post_ids);
++        tab_groups::normalize_window_groups(self.mux_window_id, pinned_after);
+ 
+-        drop(window);
+         self.update_title();
+         self.update_scrollbar();
+ 
+@@ -2803,6 +2830,7 @@ impl TermWindow {
  
                  match config.window_close_confirmation {
                      WindowCloseConfirmation::NeverPrompt => {
@@ -2618,7 +2892,7 @@ index 8111e74..4498fb1 100644
                          let con = Connection::get().expect("call on gui thread");
                          con.terminate_message_loop();
                      }
-@@ -2835,7 +2846,11 @@ impl TermWindow {
+@@ -2835,7 +2863,11 @@ impl TermWindow {
                  self.do_open_link_at_mouse_cursor(pane);
              }
              EmitEvent(name) => {
@@ -2632,7 +2906,7 @@ index 8111e74..4498fb1 100644
              CompleteSelectionOrOpenLinkAtMouseCursor(dest) => {
                  let text = self.selection_text(pane);
 diff --git a/wezterm-gui/src/termwindow/mouseevent.rs b/wezterm-gui/src/termwindow/mouseevent.rs
-index 4bf4ca1..2b492a1 100644
+index 4bf4ca1..76e7674 100644
 --- a/wezterm-gui/src/termwindow/mouseevent.rs
 +++ b/wezterm-gui/src/termwindow/mouseevent.rs
 @@ -129,6 +129,10 @@ impl super::TermWindow {
@@ -2646,7 +2920,19 @@ index 4bf4ca1..2b492a1 100644
                  if press == &MousePress::Left && self.dragging.take().is_some() {
                      // Completed a drag
                      return;
-@@ -179,6 +183,10 @@ impl super::TermWindow {
+@@ -136,6 +140,11 @@ impl super::TermWindow {
+             }
+ 
+             WMEK::Press(ref press) => {
++                if self.tab_drag.is_some() {
++                    // Cancel any active or stale tab/group drag before handling a new press
++                    // (e.g. right-clicking mid-drag to open a context menu, or after a lost mouseUp).
++                    self.cancel_tab_drag(context);
++                }
+                 capture_mouse = true;
+ 
+                 // Perform click counting
+@@ -179,6 +188,10 @@ impl super::TermWindow {
                      return;
                  }
  
@@ -2657,7 +2943,7 @@ index 4bf4ca1..2b492a1 100644
                  if let Some((item, start_event)) = self.dragging.take() {
                      self.drag_ui_item(item, start_event, x, y, event, context);
                      return;
-@@ -247,7 +255,9 @@ impl super::TermWindow {
+@@ -247,7 +260,9 @@ impl super::TermWindow {
      pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
          self.current_mouse_event = None;
          self.update_title();
@@ -2668,7 +2954,7 @@ index 4bf4ca1..2b492a1 100644
          context.invalidate();
      }
  
-@@ -463,6 +473,10 @@ impl super::TermWindow {
+@@ -463,6 +478,10 @@ impl super::TermWindow {
              WMEK::Press(MousePress::Left) => match item {
                  TabBarItem::Tab { tab_idx, .. } => {
                      self.activate_tab(tab_idx as isize).ok();
@@ -2679,7 +2965,7 @@ index 4bf4ca1..2b492a1 100644
                  }
                  TabBarItem::NewTabButton { .. } => {
                      self.do_new_tab_button_click(MousePress::Left);
-@@ -520,11 +534,15 @@ impl super::TermWindow {
+@@ -520,11 +539,15 @@ impl super::TermWindow {
                  TabBarItem::None
                  | TabBarItem::LeftStatus
                  | TabBarItem::RightStatus
@@ -2697,7 +2983,7 @@ index 4bf4ca1..2b492a1 100644
                  }
                  TabBarItem::NewTabButton { .. } => {
                      self.do_new_tab_button_click(MousePress::Right);
-@@ -550,6 +568,7 @@ impl super::TermWindow {
+@@ -550,6 +573,7 @@ impl super::TermWindow {
                  }
                  TabBarItem::WindowButton(_)
                  | TabBarItem::Tab { .. }
@@ -2705,7 +2991,7 @@ index 4bf4ca1..2b492a1 100644
                  | TabBarItem::NewTabButton { .. } => {}
              },
              WMEK::VertScrollLines(n) => {
-@@ -560,7 +579,12 @@ impl super::TermWindow {
+@@ -560,7 +584,12 @@ impl super::TermWindow {
              }
              _ => {}
          }
@@ -3356,15 +3642,15 @@ index 0bf46f4..89b73b5 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..2947414
+index 0000000..05e9276
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,2514 @@
+@@ -0,0 +1,4153 @@
 +#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
 +use crate::termwindow::{TermWindow, TermWindowNotif, UIItemType};
-+use ::window::{CursorIcon, MouseEvent, Window, WindowOps};
++use ::window::{CursorIcon, MouseButtons as WindowMouseButtons, MouseEvent, Window, WindowOps};
 +use mux::pane::CloseReason;
 +use mux::tab::TabId;
 +#[cfg(not(target_os = "macos"))]
@@ -3373,7 +3659,7 @@ index 0000000..2947414
 +use mux::Mux;
 +use parking_lot::Mutex;
 +use serde::{Deserialize, Serialize};
-+use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
 +#[cfg(target_os = "macos")]
 +use std::sync::atomic::{AtomicBool, Ordering};
 +use std::sync::LazyLock;
@@ -3391,9 +3677,31 @@ index 0000000..2947414
 +use termwiz::terminal::Terminal;
 +use wezterm_term::TerminalSize;
 +
-+const DRAG_THRESHOLD_PX: isize = 6;
 +#[cfg(not(target_os = "macos"))]
 +const MENU_CLICK_DEBOUNCE: Duration = Duration::from_millis(220);
++
++/// Physical-pixel drag start threshold scaled to cell width (~4-6pt across 1x & Retina).
++pub fn drag_threshold_px(cell_width: isize) -> isize {
++    let cw = cell_width.max(1);
++    (cw / 2).max(6)
++}
++
++/// Physical-pixel hysteresis band scaled to cell width to prevent swap oscillation.
++pub fn drag_hysteresis_px(cell_width: isize) -> isize {
++    let cw = cell_width.max(1);
++    (cw / 3).max(4)
++}
++
++/// Minimum rightward travel (in physical px) required to ungroup the rightmost tab in the window.
++pub fn right_edge_exit_margin_px(cell_width: isize) -> isize {
++    let cw = cell_width.max(1);
++    (cw * 3).max(36)
++}
++
++/// Minimum distance cursor must extend beyond the rightmost tab's right edge before ungrouping.
++pub fn right_edge_outside_px(cell_width: isize) -> isize {
++    cell_width.max(12)
++}
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 +#[serde(rename_all = "lowercase")]
@@ -3482,12 +3790,14 @@ index 0000000..2947414
 +    Tab {
 +        tab_id: TabId,
 +        start_x: isize,
++        grab_offset: isize,
 +        moved: bool,
 +        pinned_count: usize,
 +    },
 +    Group {
 +        group_id: u64,
 +        start_x: isize,
++        grab_offset: isize,
 +        moved: bool,
 +        pinned_count: usize,
 +    },
@@ -3640,13 +3950,32 @@ index 0000000..2947414
 +    out
 +}
 +
-+/// Returns the contiguous (start_idx, end_idx_inclusive) tab index span of `group_id` in `tab_ids`.
-+pub fn group_span_in_ids(tab_ids: &[TabId], group_id: u64) -> Option<(usize, usize)> {
++/// Snapshot each tab's active group id (validating that the group still exists).
++fn snapshot_window_groups(tab_ids: &[TabId]) -> Vec<Option<u64>> {
 +    let store = STORE.lock();
++    tab_ids
++        .iter()
++        .map(|tid| {
++            store
++                .tab_to_group
++                .get(tid)
++                .copied()
++                .filter(|gid| store.groups.contains_key(gid))
++        })
++        .collect()
++}
++
++/// Returns the `(start_idx, end_idx_inclusive)` span of `group_id` among unpinned tabs (`>= pinned`).
++pub fn group_span_in_groups(
++    tab_groups: &[Option<u64>],
++    group_id: u64,
++    pinned: usize,
++) -> Option<(usize, usize)> {
++    let pinned = pinned.min(tab_groups.len());
 +    let mut first = None;
 +    let mut last = None;
-+    for (idx, tid) in tab_ids.iter().enumerate() {
-+        if store.tab_to_group.get(tid).copied() == Some(group_id) {
++    for (idx, g) in tab_groups.iter().enumerate().skip(pinned) {
++        if *g == Some(group_id) {
 +            if first.is_none() {
 +                first = Some(idx);
 +            }
@@ -3654,6 +3983,12 @@ index 0000000..2947414
 +        }
 +    }
 +    first.zip(last)
++}
++
++/// Returns the (start_idx, end_idx_inclusive) tab index span of `group_id` in `tab_ids`.
++pub fn group_span_in_ids(tab_ids: &[TabId], group_id: u64) -> Option<(usize, usize)> {
++    let tab_groups = snapshot_window_groups(tab_ids);
++    group_span_in_groups(&tab_groups, group_id, 0)
 +}
 +
 +/// Query wezterm-pin-tab's `wezterm.GLOBAL.pin_tab.ids` to respect the leftmost pinned zone.
@@ -3741,6 +4076,8 @@ index 0000000..2947414
 +    );
 +    store.tab_to_group.insert(tab_id, gid);
 +    store.prune_empty_groups();
++    drop(store);
++    normalize_window_groups(window_id, pinned);
 +    Some(gid)
 +}
 +
@@ -3762,13 +4099,17 @@ index 0000000..2947414
 +    }
 +}
 +
-+pub fn expand_group_for_tab(tab_id: TabId) {
++pub fn expand_group_for_tab(tab_id: TabId) -> bool {
 +    let mut store = STORE.lock();
 +    if let Some(&gid) = store.tab_to_group.get(&tab_id) {
 +        if let Some(g) = store.groups.get_mut(&gid) {
-+            g.collapsed = false;
++            if g.collapsed {
++                g.collapsed = false;
++                return true;
++            }
 +        }
 +    }
++    false
 +}
 +
 +pub fn toggle_collapse(window_id: WindowId, group_id: u64) {
@@ -3921,13 +4262,14 @@ index 0000000..2947414
 +
 +    if let Some(anchor) = anchor_idx {
 +        let target_idx = compute_insert_after_index(total, cur_idx, anchor);
-+        if cur_idx != target_idx {
-+            let tab = win.remove_tab_idx(cur_idx);
-+            win.insert_tab_at_idx(target_idx, &tab);
++        if let Some(order) = reorder_single_index(total, cur_idx, target_idx) {
++            win.reorder_tabs(&order);
 +        }
 +    }
 +    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
-+        win.set_active_tab_idx_without_saving(new_idx);
++        if win.get_active_tab_idx() != new_idx {
++            win.set_active_tab_idx_without_saving(new_idx);
++        }
 +    }
 +}
 +
@@ -3955,13 +4297,16 @@ index 0000000..2947414
 +    if target_idx < pinned {
 +        target_idx = pinned.min(total.saturating_sub(1));
 +    }
-+    if cur_idx != target_idx {
-+        let tab = win.remove_tab_idx(cur_idx);
-+        win.insert_tab_at_idx(target_idx, &tab);
++    if let Some(order) = reorder_single_index(total, cur_idx, target_idx) {
++        win.reorder_tabs(&order);
 +    }
 +    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
-+        win.set_active_tab_idx_without_saving(new_idx);
++        if win.get_active_tab_idx() != new_idx {
++            win.set_active_tab_idx_without_saving(new_idx);
++        }
 +    }
++    drop(win);
++    normalize_window_groups(window_id, pinned);
 +}
 +
 +pub fn add_tab_to_group(window_id: WindowId, tab_id: TabId, group_id: u64) {
@@ -3983,8 +4328,6 @@ index 0000000..2947414
 +        return;
 +    }
 +
-+    let active_tab_id = win.get_active_tab().map(|t| t.tab_id());
-+
 +    let group_end = {
 +        let mut store = STORE.lock();
 +        if !store.groups.contains_key(&group_id) {
@@ -3996,6 +4339,7 @@ index 0000000..2947414
 +        let end = tab_ids
 +            .iter()
 +            .enumerate()
++            .skip(pinned)
 +            .filter_map(|(i, tid)| {
 +                (*tid != tab_id && store.tab_to_group.get(tid).copied() == Some(group_id))
 +                    .then_some(i)
@@ -4007,22 +4351,18 @@ index 0000000..2947414
 +    };
 +
 +    if let Some(end_idx) = group_end {
++        let total = win.count_tabs();
 +        let target_idx = if cur_idx < end_idx {
 +            end_idx
 +        } else {
-+            (end_idx + 1).min(win.count_tabs().saturating_sub(1))
++            (end_idx + 1).min(total.saturating_sub(1))
 +        };
-+        if cur_idx != target_idx {
-+            let tab = win.remove_tab_idx(cur_idx);
-+            win.insert_tab_at_idx(target_idx, &tab);
++        if let Some(order) = reorder_single_index(total, cur_idx, target_idx) {
++            win.reorder_tabs(&order);
 +        }
 +    }
-+
-+    if let Some(act_id) = active_tab_id {
-+        if let Some(new_act) = win.get_tab_idx_for_id(act_id) {
-+            win.set_active_tab_idx_without_saving(new_act);
-+        }
-+    }
++    drop(win);
++    normalize_window_groups(window_id, pinned);
 +}
 +
 +pub fn remove_tab_from_group(window_id: WindowId, tab_id: TabId) {
@@ -4034,7 +4374,6 @@ index 0000000..2947414
 +    let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
 +        return;
 +    };
-+    let active_tab_id = win.get_active_tab().map(|t| t.tab_id());
 +
 +    let move_after_idx = {
 +        let mut store = STORE.lock();
@@ -4062,14 +4401,22 @@ index 0000000..2947414
 +    };
 +
 +    if let Some(target_idx) = move_after_idx {
-+        let tab = win.remove_tab_idx(cur_idx);
-+        win.insert_tab_at_idx(target_idx, &tab);
-+    }
-+    if let Some(act_id) = active_tab_id {
-+        if let Some(new_act) = win.get_tab_idx_for_id(act_id) {
-+            win.set_active_tab_idx_without_saving(new_act);
++        let total = win.count_tabs();
++        if let Some(order) = reorder_single_index(total, cur_idx, target_idx) {
++            win.reorder_tabs(&order);
 +        }
 +    }
++}
++
++/// Pure helper computing an atomic single-tab move permutation (`new_order[dst] = old_src`).
++pub fn reorder_single_index(len: usize, from_idx: usize, to_idx: usize) -> Option<Vec<usize>> {
++    if len <= 1 || from_idx >= len || to_idx >= len || from_idx == to_idx {
++        return None;
++    }
++    let mut order: Vec<usize> = (0..len).collect();
++    let item = order.remove(from_idx);
++    order.insert(to_idx, item);
++    Some(order)
 +}
 +
 +/// Pure helper computing a contiguous block reorder for unit testing and `MuxWindow` moves.
@@ -4100,7 +4447,573 @@ index 0000000..2947414
 +    Some(order)
 +}
 +
-+/// Atomically moves an entire contiguous tab group so it sits starting before `insert_before_idx`.
++/// Pure helper that moves ONLY the unpinned members (`>= pinned`) of `group_id` to sit
++/// before `insert_before` (in original index space), clamped to `>= pinned`.
++/// Never swallows foreign tabs, never moves pinned tabs (`0..pinned`), heals any
++/// fragmentation of `group_id`, and refuses to bisect another group.
++pub fn reorder_group_members(
++    tab_groups: &[Option<u64>],
++    group_id: u64,
++    insert_before: usize,
++    pinned: usize,
++) -> Option<Vec<usize>> {
++    let len = tab_groups.len();
++    if len <= 1 {
++        return None;
++    }
++    let pinned = pinned.min(len);
++    let mut members = Vec::new();
++    let mut others = Vec::with_capacity(len);
++    for (i, &g) in tab_groups.iter().enumerate() {
++        if i >= pinned && g == Some(group_id) {
++            members.push(i);
++        } else {
++            others.push(i);
++        }
++    }
++    if members.is_empty() {
++        return None;
++    }
++    let clamped_insert = insert_before.max(pinned).min(len);
++    let mut split_pos = others.partition_point(|&i| i < clamped_insert).max(pinned);
++
++    // Refuse to bisect another contiguous group at `split_pos`.
++    if split_pos > pinned && split_pos < others.len() {
++        if let Some(other_gid) = tab_groups[others[split_pos - 1]] {
++            if tab_groups[others[split_pos]] == Some(other_gid) {
++                let moving_right = members[0] < clamped_insert;
++                if moving_right {
++                    while split_pos < others.len()
++                        && tab_groups[others[split_pos]] == Some(other_gid)
++                    {
++                        split_pos += 1;
++                    }
++                } else {
++                    while split_pos > pinned && tab_groups[others[split_pos - 1]] == Some(other_gid)
++                    {
++                        split_pos -= 1;
++                    }
++                }
++            }
++        }
++    }
++
++    let mut order = Vec::with_capacity(len);
++    order.extend_from_slice(&others[..split_pos]);
++    order.extend_from_slice(&members);
++    order.extend_from_slice(&others[split_pos..]);
++
++    if order.iter().enumerate().all(|(dst, &src)| dst == src) {
++        return None;
++    }
++    Some(order)
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ContiguityRepair {
++    /// Original indices (`< pinned`) whose group membership must be stripped.
++    pub ungroup_indices: Vec<usize>,
++    /// Optional atomic tab permutation (`new_order[dst] = old_src`) that compacts
++    /// any non-contiguous groups at their first appearance without touching `0..pinned`.
++    pub reorder: Option<Vec<usize>>,
++}
++
++impl ContiguityRepair {
++    pub fn is_noop(&self) -> bool {
++        self.ungroup_indices.is_empty() && self.reorder.is_none()
++    }
++}
++
++/// Pure invariant enforcer: strips group membership from pinned tabs (`0..pinned`)
++/// and compacts any non-contiguous unpinned group at its first occurrence.
++pub fn plan_group_contiguity_repair(tab_groups: &[Option<u64>], pinned: usize) -> ContiguityRepair {
++    let len = tab_groups.len();
++    let pinned = pinned.min(len);
++    let mut ungroup_indices = Vec::new();
++    let mut effective: Vec<Option<u64>> = Vec::with_capacity(len);
++    for (i, &g) in tab_groups.iter().enumerate() {
++        if i < pinned {
++            if g.is_some() {
++                ungroup_indices.push(i);
++            }
++            effective.push(None);
++        } else {
++            effective.push(g);
++        }
++    }
++
++    // Fast path: check if all unpinned groups are already strictly contiguous.
++    let mut closed: HashSet<u64> = HashSet::new();
++    let mut prev: Option<u64> = None;
++    let mut fragmented = false;
++    for &g in &effective[pinned..] {
++        if g != prev {
++            if let Some(pg) = prev {
++                closed.insert(pg);
++            }
++            if let Some(ng) = g {
++                if closed.contains(&ng) {
++                    fragmented = true;
++                    break;
++                }
++            }
++            prev = g;
++        }
++    }
++
++    if !fragmented {
++        return ContiguityRepair {
++            ungroup_indices,
++            reorder: None,
++        };
++    }
++
++    let mut emitted = vec![false; len];
++    let mut order = Vec::with_capacity(len);
++    for i in 0..pinned {
++        emitted[i] = true;
++        order.push(i);
++    }
++    for i in pinned..len {
++        if emitted[i] {
++            continue;
++        }
++        if let Some(gid) = effective[i] {
++            for j in i..len {
++                if !emitted[j] && effective[j] == Some(gid) {
++                    emitted[j] = true;
++                    order.push(j);
++                }
++            }
++        } else {
++            emitted[i] = true;
++            order.push(i);
++        }
++    }
++
++    let changed = order.iter().enumerate().any(|(dst, &src)| dst != src);
++    ContiguityRepair {
++        ungroup_indices,
++        reorder: changed.then_some(order),
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ExternalTabMovePlan {
++    pub order: Option<Vec<usize>>,
++    /// Resulting group membership for the moved tab (originally at `from_idx`).
++    pub moved_tab_group: Option<u64>,
++    /// Additional original indices (`!= from_idx`) whose group membership must be stripped.
++    pub ungroup_indices: Vec<usize>,
++}
++
++/// Pure planner for external tab moves (`MoveTab` / `MoveTabRelative` / `wezterm-pin-tab`).
++/// Preserves strict group contiguity and pinned-zone exclusion for every possible move.
++pub fn plan_external_tab_move(
++    tab_groups: &[Option<u64>],
++    from_idx: usize,
++    to_idx: usize,
++    pinned: usize,
++) -> Option<ExternalTabMovePlan> {
++    let len = tab_groups.len();
++    if len == 0 || from_idx >= len || to_idx >= len {
++        return None;
++    }
++    let pinned = pinned.min(len);
++    if from_idx == to_idx {
++        if from_idx < pinned && tab_groups[from_idx].is_some() {
++            return Some(ExternalTabMovePlan {
++                order: None,
++                moved_tab_group: None,
++                ungroup_indices: vec![],
++            });
++        }
++        return None;
++    }
++
++    let moving_gid = if from_idx < pinned {
++        None
++    } else {
++        tab_groups[from_idx]
++    };
++
++    let rest_indices: Vec<usize> = (0..len).filter(|&i| i != from_idx).collect();
++    let rest_groups: Vec<Option<u64>> = rest_indices
++        .iter()
++        .map(|&orig| {
++            if orig < pinned {
++                None
++            } else {
++                tab_groups[orig]
++            }
++        })
++        .collect();
++
++    let mut dest = to_idx.min(rest_indices.len());
++    let moved_tab_group = if dest < pinned {
++        None
++    } else {
++        let other_span = moving_gid.and_then(|mg| {
++            let mut first = None;
++            let mut last = None;
++            for (pos, &g) in rest_groups.iter().enumerate() {
++                if g == Some(mg) {
++                    if first.is_none() {
++                        first = Some(pos);
++                    }
++                    last = Some(pos);
++                }
++            }
++            first.zip(last)
++        });
++        match (moving_gid, other_span) {
++            (Some(mg), Some((rs, re))) => {
++                if dest >= rs && dest <= re + 1 {
++                    Some(mg)
++                } else {
++                    None
++                }
++            }
++            (Some(mg), None) => Some(mg),
++            (None, _) => None,
++        }
++    };
++
++    if dest >= pinned {
++        let min_unpinned_pos = if from_idx < pinned {
++            pinned.saturating_sub(1)
++        } else {
++            pinned
++        };
++        let left_g = dest
++            .checked_sub(1)
++            .and_then(|p| rest_groups.get(p).copied())
++            .flatten();
++        let right_g = rest_groups.get(dest).copied().flatten();
++        if let (Some(lg), Some(rg)) = (left_g, right_g) {
++            if lg == rg && Some(lg) != moved_tab_group {
++                if to_idx > from_idx {
++                    while dest < rest_groups.len() && rest_groups[dest] == Some(lg) {
++                        dest += 1;
++                    }
++                } else {
++                    while dest > min_unpinned_pos && rest_groups[dest - 1] == Some(lg) {
++                        dest -= 1;
++                    }
++                }
++            }
++        }
++    }
++
++    let mut base_order = Vec::with_capacity(len);
++    base_order.extend_from_slice(&rest_indices[..dest]);
++    base_order.push(from_idx);
++    base_order.extend_from_slice(&rest_indices[dest..]);
++
++    let post_groups: Vec<Option<u64>> = base_order
++        .iter()
++        .map(|&orig| {
++            if orig == from_idx {
++                moved_tab_group
++            } else {
++                tab_groups[orig]
++            }
++        })
++        .collect();
++
++    let post_pinned = if from_idx < pinned && dest >= pinned {
++        pinned.saturating_sub(1)
++    } else {
++        pinned
++    };
++    let repair = plan_group_contiguity_repair(&post_groups, post_pinned);
++    let final_order = match repair.reorder {
++        Some(repair_order) => repair_order.into_iter().map(|i| base_order[i]).collect(),
++        None => base_order.clone(),
++    };
++    let mut final_moved_group = moved_tab_group;
++    let mut ungroup_indices = Vec::new();
++    for pos in repair.ungroup_indices {
++        let orig_idx = base_order[pos];
++        if orig_idx == from_idx {
++            final_moved_group = None;
++        } else {
++            ungroup_indices.push(orig_idx);
++        }
++    }
++
++    let order_changed = final_order.iter().enumerate().any(|(dst, &src)| dst != src);
++    let group_changed = tab_groups[from_idx] != final_moved_group || !ungroup_indices.is_empty();
++    if !order_changed && !group_changed {
++        return None;
++    }
++
++    Some(ExternalTabMovePlan {
++        order: order_changed.then_some(final_order),
++        moved_tab_group: final_moved_group,
++        ungroup_indices,
++    })
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct SingleTabMutation {
++    pub order: Option<Vec<usize>>,
++    pub final_group: Option<u64>,
++    pub ungroup_indices: Vec<usize>,
++}
++
++/// Pure invariant-preserving planner for single-tab drag moves & group changes.
++/// Guarantees pinned exclusion and strict contiguity for every group in the window.
++pub fn plan_single_tab_mutation(
++    tab_groups: &[Option<u64>],
++    cur_idx: usize,
++    target_idx: usize,
++    new_group: Option<u64>,
++    pinned: usize,
++) -> Option<SingleTabMutation> {
++    let len = tab_groups.len();
++    if len == 0 || cur_idx >= len || target_idx >= len {
++        return None;
++    }
++    let pinned = pinned.min(len);
++
++    if cur_idx < pinned {
++        if target_idx >= pinned {
++            return None;
++        }
++        let order = reorder_single_index(len, cur_idx, target_idx);
++        if order.is_none() && tab_groups[cur_idx].is_none() {
++            return None;
++        }
++        return Some(SingleTabMutation {
++            order,
++            final_group: None,
++            ungroup_indices: vec![],
++        });
++    }
++
++    let mut dest = target_idx.max(pinned).min(len - 1);
++    let final_group = new_group;
++    let rest_indices: Vec<usize> = (0..len).filter(|&i| i != cur_idx).collect();
++    let rest_groups: Vec<Option<u64>> = rest_indices
++        .iter()
++        .map(|&orig| {
++            if orig < pinned {
++                None
++            } else {
++                tab_groups[orig]
++            }
++        })
++        .collect();
++
++    // If joining an existing group, clamp destination so it is adjacent to / inside that group.
++    if let Some(dst_gid) = final_group {
++        let mut first = None;
++        let mut last = None;
++        for (pos, &g) in rest_groups.iter().enumerate().skip(pinned) {
++            if g == Some(dst_gid) {
++                if first.is_none() {
++                    first = Some(pos);
++                }
++                last = Some(pos);
++            }
++        }
++        if let (Some(rs), Some(re)) = (first, last) {
++            dest = dest.clamp(rs, re + 1);
++        }
++    }
++
++    // Never bisect another group (including the tab's former group when ungrouping in place).
++    let left_g = if dest > pinned {
++        rest_groups.get(dest - 1).copied().flatten()
++    } else {
++        None
++    };
++    let right_g = rest_groups.get(dest).copied().flatten();
++    if let (Some(lg), Some(rg)) = (left_g, right_g) {
++        if lg == rg && Some(lg) != final_group {
++            if dest >= cur_idx {
++                while dest < rest_groups.len() && rest_groups[dest] == Some(lg) {
++                    dest += 1;
++                }
++            } else {
++                while dest > pinned && rest_groups[dest - 1] == Some(lg) {
++                    dest -= 1;
++                }
++            }
++        }
++    }
++
++    let mut base_order = Vec::with_capacity(len);
++    base_order.extend_from_slice(&rest_indices[..dest]);
++    base_order.push(cur_idx);
++    base_order.extend_from_slice(&rest_indices[dest..]);
++
++    let post_groups: Vec<Option<u64>> = base_order
++        .iter()
++        .map(|&orig| {
++            if orig == cur_idx {
++                final_group
++            } else {
++                tab_groups[orig]
++            }
++        })
++        .collect();
++
++    let repair = plan_group_contiguity_repair(&post_groups, pinned);
++    let final_order = match repair.reorder {
++        Some(repair_order) => repair_order.into_iter().map(|i| base_order[i]).collect(),
++        None => base_order.clone(),
++    };
++    let mut resolved_group = final_group;
++    let mut ungroup_indices = Vec::new();
++    for pos in repair.ungroup_indices {
++        let orig_idx = base_order[pos];
++        if orig_idx == cur_idx {
++            resolved_group = None;
++        } else {
++            ungroup_indices.push(orig_idx);
++        }
++    }
++
++    let order_changed = final_order.iter().enumerate().any(|(dst, &src)| dst != src);
++    let group_changed = tab_groups[cur_idx] != resolved_group || !ungroup_indices.is_empty();
++    if !order_changed && !group_changed {
++        return None;
++    }
++
++    Some(SingleTabMutation {
++        order: order_changed.then_some(final_order),
++        final_group: resolved_group,
++        ungroup_indices,
++    })
++}
++
++/// Repairs any pinned-tab group membership or non-contiguous group spans in `window_id`.
++/// Returns `true` if any group membership or tab order was updated.
++pub fn normalize_window_groups(window_id: WindowId, pinned: usize) -> bool {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return false;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    if tab_ids.is_empty() {
++        return false;
++    }
++    let tab_groups = snapshot_window_groups(&tab_ids);
++    let repair = plan_group_contiguity_repair(&tab_groups, pinned);
++    if repair.is_noop() {
++        return false;
++    }
++
++    let reordered = repair
++        .reorder
++        .as_ref()
++        .is_some_and(|order| win.reorder_tabs(order));
++    drop(win);
++
++    let mut group_changed = false;
++    if !repair.ungroup_indices.is_empty() {
++        let mut store = STORE.lock();
++        for &orig_idx in &repair.ungroup_indices {
++            if let Some(&tid) = tab_ids.get(orig_idx) {
++                if store.tab_to_group.remove(&tid).is_some() {
++                    group_changed = true;
++                }
++            }
++        }
++        if group_changed {
++            store.prune_empty_groups();
++        }
++    }
++
++    reordered || group_changed
++}
++
++/// Executes an external tab move (`MoveTab` / `MoveTabRelative` / pin toggle) atomically
++/// while preserving all tab-group contiguity and pinned-zone invariants.
++pub fn move_tab_preserving_groups(
++    window_id: WindowId,
++    from_idx: usize,
++    to_idx: usize,
++    pinned: usize,
++) -> bool {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return false;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    let tab_groups = snapshot_window_groups(&tab_ids);
++    let Some(plan) = plan_external_tab_move(&tab_groups, from_idx, to_idx, pinned) else {
++        return false;
++    };
++    let moved_tab_id = tab_ids[from_idx];
++
++    let reordered = plan
++        .order
++        .as_ref()
++        .is_some_and(|order| win.reorder_tabs(order));
++    if let Some(new_idx) = win.get_tab_idx_for_id(moved_tab_id) {
++        if win.get_active_tab_idx() != new_idx {
++            win.set_active_tab_idx_without_saving(new_idx);
++        }
++    }
++    drop(win);
++
++    let mut group_changed = false;
++    {
++        let mut store = STORE.lock();
++        let prev_group = store.tab_to_group.get(&moved_tab_id).copied();
++        if prev_group != plan.moved_tab_group {
++            match plan.moved_tab_group {
++                Some(gid) if store.groups.contains_key(&gid) => {
++                    store.tab_to_group.insert(moved_tab_id, gid);
++                }
++                _ => {
++                    store.tab_to_group.remove(&moved_tab_id);
++                }
++            }
++            group_changed = true;
++        }
++        for &orig_idx in &plan.ungroup_indices {
++            if let Some(&tid) = tab_ids.get(orig_idx) {
++                if store.tab_to_group.remove(&tid).is_some() {
++                    group_changed = true;
++                }
++            }
++        }
++        if group_changed {
++            store.prune_empty_groups();
++        }
++    }
++
++    reordered || group_changed
++}
++
++/// Atomically moves ONLY the unpinned members of `group_id` to sit starting before `insert_before_idx`.
++pub fn move_group_block_with_pinned(
++    window_id: WindowId,
++    group_id: u64,
++    insert_before_idx: usize,
++    pinned: usize,
++) -> bool {
++    let mux = Mux::get();
++    let Some(mut win) = mux.get_window_mut(window_id) else {
++        return false;
++    };
++    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
++    if tab_ids.len() <= 1 {
++        return false;
++    }
++    let tab_groups = snapshot_window_groups(&tab_ids);
++    let Some(new_order) = reorder_group_members(&tab_groups, group_id, insert_before_idx, pinned)
++    else {
++        return false;
++    };
++    win.reorder_tabs(&new_order)
++}
++
++/// Atomically moves an entire tab group so it sits starting before `insert_before_idx`.
 +pub fn move_group_block(window_id: WindowId, group_id: u64, insert_before_idx: usize) -> bool {
 +    let mux = Mux::get();
 +    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
@@ -4111,34 +5024,80 @@ index 0000000..2947414
 +        return false;
 +    }
 +    let pinned = pinned_count_for_tabs(&initial_ids);
++    move_group_block_with_pinned(window_id, group_id, insert_before_idx, pinned)
++}
++
++/// Moves a single tab to `target_idx` and sets its group membership while enforcing
++/// strict contiguity and pinned-zone invariants.
++pub fn move_single_tab_with_group_pinned(
++    window_id: WindowId,
++    tab_id: TabId,
++    target_idx: usize,
++    new_group: Option<u64>,
++    pinned: usize,
++) -> bool {
++    let mux = Mux::get();
 +    let Some(mut win) = mux.get_window_mut(window_id) else {
 +        return false;
 +    };
 +    let tab_ids: Vec<TabId> = win.iter_tabs().map(|t| t.tab_id()).collect();
-+    let total = tab_ids.len();
-+    if total <= 1 {
++    if tab_ids.is_empty() || target_idx >= tab_ids.len() {
 +        return false;
 +    }
-+    let pinned = pinned.min(total);
-+    let Some((g_start, g_end)) = group_span_in_ids(&tab_ids, group_id) else {
++    let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
 +        return false;
 +    };
-+    let clamped_insert = insert_before_idx.max(pinned).min(total);
-+    let Some(new_order) = reorder_block_indices(total, g_start, g_end, clamped_insert) else {
++    let tab_groups = snapshot_window_groups(&tab_ids);
++    let validated_new_group = new_group.filter(|gid| STORE.lock().groups.contains_key(gid));
++    let Some(mutation) = plan_single_tab_mutation(
++        &tab_groups,
++        cur_idx,
++        target_idx,
++        validated_new_group,
++        pinned,
++    ) else {
 +        return false;
 +    };
 +
-+    let active_tab_id = win.get_active_tab().map(|t| t.tab_id());
-+    let tabs: Vec<_> = (0..total).map(|_| win.remove_tab_idx(0)).collect();
-+    for (dst, old_idx) in new_order.into_iter().enumerate() {
-+        win.insert_tab_at_idx(dst, &tabs[old_idx]);
-+    }
-+    if let Some(act_id) = active_tab_id {
-+        if let Some(new_act) = win.get_tab_idx_for_id(act_id) {
-+            win.set_active_tab_idx_without_saving(new_act);
++    let reordered = mutation
++        .order
++        .as_ref()
++        .is_some_and(|order| win.reorder_tabs(order));
++    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
++        if win.get_active_tab_idx() != new_idx {
++            win.set_active_tab_idx_without_saving(new_idx);
 +        }
 +    }
-+    true
++    drop(win);
++
++    let mut group_changed = false;
++    {
++        let mut store = STORE.lock();
++        let prev_group = store.tab_to_group.get(&tab_id).copied();
++        if prev_group != mutation.final_group {
++            match mutation.final_group {
++                Some(gid) if store.groups.contains_key(&gid) => {
++                    store.tab_to_group.insert(tab_id, gid);
++                }
++                _ => {
++                    store.tab_to_group.remove(&tab_id);
++                }
++            }
++            group_changed = true;
++        }
++        for &orig_idx in &mutation.ungroup_indices {
++            if let Some(&tid) = tab_ids.get(orig_idx) {
++                if store.tab_to_group.remove(&tid).is_some() {
++                    group_changed = true;
++                }
++            }
++        }
++        if group_changed {
++            store.prune_empty_groups();
++        }
++    }
++
++    reordered || group_changed
 +}
 +
 +/// Moves a single tab to `target_idx` and sets its group membership cleanly.
@@ -4149,53 +5108,30 @@ index 0000000..2947414
 +    new_group: Option<u64>,
 +) -> bool {
 +    let mux = Mux::get();
-+    let Some(mut win) = mux.get_window_mut(window_id) else {
-+        return false;
++    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(win) => win.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return false,
 +    };
-+    let total = win.count_tabs();
-+    if total == 0 || target_idx >= total {
-+        return false;
-+    }
-+    let Some(cur_idx) = win.get_tab_idx_for_id(tab_id) else {
-+        return false;
-+    };
-+    let cur_group = group_for_tab(tab_id).map(|g| g.id);
-+    if cur_idx == target_idx && cur_group == new_group {
-+        return false;
-+    }
-+
-+    if cur_idx != target_idx {
-+        let tab = win.remove_tab_idx(cur_idx);
-+        win.insert_tab_at_idx(target_idx, &tab);
-+    }
-+    if let Some(new_idx) = win.get_tab_idx_for_id(tab_id) {
-+        win.set_active_tab_idx_without_saving(new_idx);
-+    }
-+    drop(win);
-+
-+    if cur_group != new_group {
-+        let mut store = STORE.lock();
-+        match new_group {
-+            Some(gid) if store.groups.contains_key(&gid) => {
-+                store.tab_to_group.insert(tab_id, gid);
-+            }
-+            _ => {
-+                store.tab_to_group.remove(&tab_id);
-+            }
-+        }
-+        store.prune_empty_groups();
-+    }
-+    true
++    let pinned = pinned_count_for_tabs(&initial_ids);
++    move_single_tab_with_group_pinned(window_id, tab_id, target_idx, new_group, pinned)
 +}
 +
 +fn move_group_step(window_id: WindowId, group_id: u64, dir: isize) -> bool {
 +    let mux = Mux::get();
++    let initial_ids: Vec<TabId> = match mux.get_window(window_id) {
++        Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
++        None => return false,
++    };
++    let pinned = pinned_count_for_tabs(&initial_ids);
++    normalize_window_groups(window_id, pinned);
++
 +    let tab_ids: Vec<TabId> = match mux.get_window(window_id) {
 +        Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
 +        None => return false,
 +    };
-+    let pinned = pinned_count_for_tabs(&tab_ids);
-+    let Some((g_start, g_end)) = group_span_in_ids(&tab_ids, group_id) else {
++    let pinned = pinned.min(tab_ids.len());
++    let tab_groups = snapshot_window_groups(&tab_ids);
++    let Some((g_start, g_end)) = group_span_in_groups(&tab_groups, group_id, pinned) else {
 +        return false;
 +    };
 +    if dir < 0 {
@@ -4203,56 +5139,410 @@ index 0000000..2947414
 +            return false;
 +        }
 +        let neighbor_idx = g_start - 1;
-+        let insert_before = match group_for_tab(tab_ids[neighbor_idx]) {
-+            Some(other) => group_span_in_ids(&tab_ids, other.id)
++        let insert_before = match tab_groups[neighbor_idx] {
++            Some(other_gid) => group_span_in_groups(&tab_groups, other_gid, pinned)
 +                .map(|(s, _)| s)
 +                .unwrap_or(neighbor_idx),
 +            None => neighbor_idx,
 +        };
-+        move_group_block(window_id, group_id, insert_before)
++        move_group_block_with_pinned(window_id, group_id, insert_before, pinned)
 +    } else {
 +        if g_end + 1 >= tab_ids.len() {
 +            return false;
 +        }
 +        let neighbor_idx = g_end + 1;
-+        let insert_before = match group_for_tab(tab_ids[neighbor_idx]) {
-+            Some(other) => group_span_in_ids(&tab_ids, other.id)
++        let insert_before = match tab_groups[neighbor_idx] {
++            Some(other_gid) => group_span_in_groups(&tab_groups, other_gid, pinned)
 +                .map(|(_, e)| e + 1)
 +                .unwrap_or(neighbor_idx + 1),
 +            None => neighbor_idx + 1,
 +        };
-+        move_group_block(window_id, group_id, insert_before)
++        move_group_block_with_pinned(window_id, group_id, insert_before, pinned)
 +    }
 +}
 +
-+#[derive(Clone, Debug)]
-+struct VisualUnit {
-+    is_group: bool,
-+    group_id: Option<u64>,
-+    tab_start: usize,
-+    tab_end: usize,
-+    px_start: isize,
-+    px_end: isize,
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct VisualUnit {
++    pub is_group: bool,
++    pub group_id: Option<u64>,
++    pub tab_start: usize,
++    pub tab_end: usize,
++    pub px_start: isize,
++    pub px_end: isize,
 +}
 +
-+impl VisualUnit {
-+    fn midpoint(&self) -> isize {
-+        (self.px_start + self.px_end) / 2
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct GroupDragStep {
++    pub insert_before: usize,
++    pub dir: isize,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SingleTabDragAction {
++    pub target_idx: usize,
++    pub new_group: Option<u64>,
++    pub reanchor_grab: bool,
++    pub dir: isize,
++}
++
++/// Builds ordered top-level unpinned visual units (groups and ungrouped tabs),
++/// defensively deduplicating any duplicate `TabGroup` chips.
++pub fn build_visual_units(
++    tab_groups: &[Option<u64>],
++    visuals: &[(TabBarItem, isize, isize)],
++    pinned: usize,
++) -> Vec<VisualUnit> {
++    let total = tab_groups.len();
++    let pinned = pinned.min(total);
++    let mut units: Vec<VisualUnit> = Vec::new();
++    let mut seen_groups: HashSet<u64> = HashSet::new();
++
++    for &(item, x0, x1) in visuals {
++        match item {
++            TabBarItem::TabGroup { group_id: gid } => {
++                if !seen_groups.insert(gid) {
++                    continue;
++                }
++                if let Some((s, e)) = group_span_in_groups(tab_groups, gid, pinned) {
++                    units.push(VisualUnit {
++                        is_group: true,
++                        group_id: Some(gid),
++                        tab_start: s,
++                        tab_end: e,
++                        px_start: x0,
++                        px_end: x1,
++                    });
++                }
++            }
++            TabBarItem::Tab { tab_idx, .. } => {
++                if tab_idx < pinned || tab_idx >= total {
++                    continue;
++                }
++                if let Some(gid) = tab_groups[tab_idx] {
++                    if let Some(unit) = units
++                        .iter_mut()
++                        .rev()
++                        .find(|u| u.is_group && u.group_id == Some(gid))
++                    {
++                        unit.px_start = unit.px_start.min(x0);
++                        unit.px_end = unit.px_end.max(x1);
++                    }
++                } else {
++                    units.push(VisualUnit {
++                        is_group: false,
++                        group_id: None,
++                        tab_start: tab_idx,
++                        tab_end: tab_idx,
++                        px_start: x0,
++                        px_end: x1,
++                    });
++                }
++            }
++            _ => {}
++        }
 +    }
++    units
++}
++
++/// Pure symmetric, oscillation-free planner for dragging a tab group unit.
++/// `drag_x = mouse_x - grab_offset` is the virtual left edge of the dragged group.
++pub fn plan_group_drag_step(
++    units: &[VisualUnit],
++    group_id: u64,
++    drag_x: isize,
++    hysteresis: isize,
++) -> Option<GroupDragStep> {
++    let my_pos = units.iter().position(|u| u.group_id == Some(group_id))?;
++    let my_unit = &units[my_pos];
++    let hysteresis = hysteresis.max(0);
++
++    // Moving LEFT: swapping shifts `my_unit.px_start` left by `slot_left = my_unit.px_start - left.px_start`.
++    if my_pos > 0 {
++        let left = &units[my_pos - 1];
++        let slot_left = (my_unit.px_start - left.px_start).max(1);
++        let h = hysteresis.min(slot_left / 4);
++        if drag_x < my_unit.px_start - slot_left / 2 - h {
++            return Some(GroupDragStep {
++                insert_before: left.tab_start,
++                dir: -1,
++            });
++        }
++    }
++
++    // Moving RIGHT: swapping shifts `my_unit.px_start` right by `slot_right = right.px_end - my_unit.px_end`,
++    // completely independent of `my_unit`'s own width (no dead zone when grabbing the leftmost chip).
++    if my_pos + 1 < units.len() {
++        let right = &units[my_pos + 1];
++        let slot_right = (right.px_end - my_unit.px_end).max(1);
++        let h = hysteresis.min(slot_right / 4);
++        if drag_x > my_unit.px_start + slot_right / 2 + h {
++            return Some(GroupDragStep {
++                insert_before: right.tab_end + 1,
++                dir: 1,
++            });
++        }
++    }
++
++    None
++}
++
++/// Pure symmetric, oscillation-free planner for single-tab mouse drags.
++#[allow(clippy::too_many_arguments)]
++pub fn plan_single_tab_drag_step(
++    tab_groups: &[Option<u64>],
++    collapsed_groups: &HashSet<u64>,
++    visuals: &[(TabBarItem, isize, isize)],
++    cur_idx: usize,
++    mx: isize,
++    grab_offset: isize,
++    pinned: usize,
++    hysteresis: isize,
++    right_exit_margin: isize,
++    right_outside_px: isize,
++) -> Option<SingleTabDragAction> {
++    let total = tab_groups.len();
++    if total == 0 || cur_idx >= total {
++        return None;
++    }
++    let pinned = pinned.min(total);
++    let is_pinned = cur_idx < pinned;
++    let hysteresis = hysteresis.max(0);
++    let drag_x = mx - grab_offset;
++
++    let cur_vis_pos = visuals.iter().position(
++        |(item, _, _)| matches!(item, TabBarItem::Tab { tab_idx, .. } if *tab_idx == cur_idx),
++    )?;
++    let (_, cur_x0, cur_x1) = visuals[cur_vis_pos];
++
++    if is_pinned {
++        // Constrain pinned tab drags strictly inside [0..pinned).
++        if cur_vis_pos > 0 {
++            if let (
++                TabBarItem::Tab {
++                    tab_idx: left_idx, ..
++                },
++                lx0,
++                _lx1,
++            ) = visuals[cur_vis_pos - 1]
++            {
++                if left_idx < pinned {
++                    let slot_left = (cur_x0 - lx0).max(1);
++                    let h = hysteresis.min(slot_left / 4);
++                    if drag_x < cur_x0 - slot_left / 2 - h {
++                        return Some(SingleTabDragAction {
++                            target_idx: left_idx,
++                            new_group: None,
++                            reanchor_grab: false,
++                            dir: -1,
++                        });
++                    }
++                }
++            }
++        }
++        if cur_vis_pos + 1 < visuals.len() {
++            if let (
++                TabBarItem::Tab {
++                    tab_idx: right_idx, ..
++                },
++                _rx0,
++                rx1,
++            ) = visuals[cur_vis_pos + 1]
++            {
++                if right_idx < pinned {
++                    let slot_right = (rx1 - cur_x1).max(1);
++                    let h = hysteresis.min(slot_right / 4);
++                    if drag_x > cur_x0 + slot_right / 2 + h {
++                        return Some(SingleTabDragAction {
++                            target_idx: right_idx,
++                            new_group: None,
++                            reanchor_grab: false,
++                            dir: 1,
++                        });
++                    }
++                }
++            }
++        }
++        return None;
++    }
++
++    // Unpinned tab drag with symmetric Chrome-style group enter/exit/reorder.
++    let cur_group = tab_groups[cur_idx];
++    let cur_group_is_singleton = cur_group.is_some_and(|gid| {
++        tab_groups[pinned..]
++            .iter()
++            .filter(|&&g| g == Some(gid))
++            .count()
++            == 1
++    });
++
++    // Moving LEFT
++    if cur_vis_pos > 0 {
++        match visuals[cur_vis_pos - 1] {
++            (TabBarItem::TabGroup { group_id: left_gid }, lx0, _lx1) => {
++                let slot_left = (cur_x0 - lx0).max(1);
++                let h = hysteresis.min(slot_left / 4);
++                if drag_x < cur_x0 - slot_left / 2 - h {
++                    if cur_group == Some(left_gid) {
++                        // Dragged left past our own group chip -> exit group to the left.
++                        let target = group_span_in_groups(tab_groups, left_gid, pinned)
++                            .map(|(s, _)| s)
++                            .unwrap_or(cur_idx);
++                        return Some(SingleTabDragAction {
++                            target_idx: target,
++                            new_group: None,
++                            reanchor_grab: false,
++                            dir: -1,
++                        });
++                    } else if let Some((g_start, _)) =
++                        group_span_in_groups(tab_groups, left_gid, pinned)
++                    {
++                        // Dragged left over a collapsed group chip -> hop cleanly before it.
++                        return Some(SingleTabDragAction {
++                            target_idx: g_start.max(pinned),
++                            new_group: None,
++                            reanchor_grab: false,
++                            dir: -1,
++                        });
++                    }
++                }
++            }
++            (
++                TabBarItem::Tab {
++                    tab_idx: left_idx, ..
++                },
++                lx0,
++                _lx1,
++            ) => {
++                if left_idx >= pinned && left_idx < total {
++                    let slot_left = (cur_x0 - lx0).max(1);
++                    let h = hysteresis.min(slot_left / 4);
++                    if drag_x < cur_x0 - slot_left / 2 - h {
++                        let left_group = tab_groups[left_idx];
++                        return Some(SingleTabDragAction {
++                            target_idx: left_idx,
++                            new_group: left_group,
++                            reanchor_grab: false,
++                            dir: -1,
++                        });
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    // Moving RIGHT
++    if cur_vis_pos + 1 < visuals.len() {
++        match visuals[cur_vis_pos + 1] {
++            (
++                TabBarItem::TabGroup {
++                    group_id: right_gid,
++                },
++                _rx0,
++                rx1,
++            ) => {
++                let slot_right = (rx1 - cur_x1).max(1);
++                let h = hysteresis.min(slot_right / 4);
++                if drag_x > cur_x0 + slot_right / 2 + h {
++                    if let Some(my_gid) = cur_group {
++                        // Always exit current group into the gap before `right_gid` first
++                        // (even if `right_gid` is collapsed) and re-anchor grab_offset so a
++                        // disappearing 1-tab chip or stationary tab never teleports into/past `right_gid`.
++                        let target = group_span_in_groups(tab_groups, my_gid, pinned)
++                            .map(|(_, e)| e)
++                            .unwrap_or(cur_idx);
++                        return Some(SingleTabDragAction {
++                            target_idx: target,
++                            new_group: None,
++                            reanchor_grab: true,
++                            dir: 1,
++                        });
++                    } else if collapsed_groups.contains(&right_gid) {
++                        // Hop cleanly past collapsed group.
++                        if let Some((_, g_end)) =
++                            group_span_in_groups(tab_groups, right_gid, pinned)
++                        {
++                            return Some(SingleTabDragAction {
++                                target_idx: g_end,
++                                new_group: None,
++                                reanchor_grab: false,
++                                dir: 1,
++                            });
++                        }
++                    } else {
++                        // Enter expanded group on the right at its first slot.
++                        return Some(SingleTabDragAction {
++                            target_idx: cur_idx,
++                            new_group: Some(right_gid),
++                            reanchor_grab: false,
++                            dir: 1,
++                        });
++                    }
++                }
++            }
++            (
++                TabBarItem::Tab {
++                    tab_idx: right_idx, ..
++                },
++                _rx0,
++                rx1,
++            ) => {
++                if right_idx >= pinned && right_idx < total {
++                    let slot_right = (rx1 - cur_x1).max(1);
++                    let h = hysteresis.min(slot_right / 4);
++                    if drag_x > cur_x0 + slot_right / 2 + h {
++                        let right_group = tab_groups[right_idx];
++                        let leaving_singleton = cur_group_is_singleton && right_group != cur_group;
++                        return Some(SingleTabDragAction {
++                            target_idx: right_idx,
++                            new_group: right_group,
++                            reanchor_grab: leaving_singleton,
++                            dir: 1,
++                        });
++                    }
++                }
++            }
++            _ => {}
++        }
++    } else if let Some(my_gid) = cur_group {
++        // Dragged deliberately past the right end of the last tab in the window -> exit group.
++        if drag_x > cur_x0 + right_exit_margin && mx > cur_x1 + right_outside_px {
++            let target = group_span_in_groups(tab_groups, my_gid, pinned)
++                .map(|(_, e)| e)
++                .unwrap_or(cur_idx);
++            return Some(SingleTabDragAction {
++                target_idx: target,
++                new_group: None,
++                reanchor_grab: true,
++                dir: 1,
++            });
++        }
++    }
++
++    None
++}
++
++fn collapsed_groups_in_snapshot(tab_groups: &[Option<u64>]) -> HashSet<u64> {
++    let store = STORE.lock();
++    tab_groups
++        .iter()
++        .flatten()
++        .copied()
++        .filter(|gid| store.groups.get(gid).map(|g| g.collapsed).unwrap_or(false))
++        .collect()
 +}
 +
 +impl TermWindow {
-+    fn refresh_tab_bar_after_drag(&mut self, context: &dyn WindowOps) {
-+        self.update_title();
-+        // Rebuild tab-bar UI items immediately so rapid consecutive mouse-move
-+        // events use fresh pixel coordinates rather than waiting for the next paint.
++    fn sync_tab_bar_ui_items(&mut self) {
 +        self.ui_items
-+            .retain(|u| !matches!(u.item_type, UIItemType::TabBar(_)));
++            .retain(|u| !matches!(u.item_type, UIItemType::TabBar(_) | UIItemType::CloseTab(_)));
 +        if self.config.use_fancy_tab_bar {
-+            let palette = self.palette().clone();
-+            if let Ok(tab_bar) = self.build_fancy_tab_bar(&palette) {
-+                self.ui_items.append(&mut tab_bar.ui_items());
-+                self.fancy_tab_bar.replace(tab_bar);
++            if self.render_state.is_some() {
++                let palette = self.palette().clone();
++                if let Ok(tab_bar) = self.build_fancy_tab_bar(&palette) {
++                    self.ui_items.append(&mut tab_bar.ui_items());
++                    self.fancy_tab_bar.replace(tab_bar);
++                }
 +            }
 +        } else {
 +            let border = self.get_os_border();
@@ -4270,7 +5560,31 @@ index 0000000..2947414
 +                self.render_metrics.cell_size.width as usize,
 +            ));
 +        }
++    }
++
++    fn refresh_tab_bar_after_drag(&mut self, context: &dyn WindowOps) {
++        // Use post-status update so consecutive mouse-move swaps don't trigger Lua
++        // `update-status` / `wezterm-pin-tab` reconciliation mid-drag.
++        self.update_title_post_status();
++        self.sync_tab_bar_ui_items();
 +        context.invalidate();
++    }
++
++    fn tab_count_for_drag(&self) -> usize {
++        Mux::get()
++            .get_window(self.mux_window_id)
++            .map(|w| w.count_tabs())
++            .unwrap_or(0)
++    }
++
++    fn compute_tab_reanchor_offset(&self, tab_id: TabId, mx: isize) -> Option<isize> {
++        let cur_idx = Mux::get()
++            .get_window(self.mux_window_id)
++            .and_then(|w| w.get_tab_idx_for_id(tab_id))?;
++        let visuals = self.tab_bar_visual_items();
++        visuals.into_iter().find_map(|(item, x0, _)| {
++            matches!(item, TabBarItem::Tab { tab_idx, .. } if tab_idx == cur_idx).then_some(mx - x0)
++        })
 +    }
 +
 +    pub fn is_tab_being_dragged(&self, tab_idx: usize) -> bool {
@@ -4309,9 +5623,29 @@ index 0000000..2947414
 +            return;
 +        };
 +        let pinned_count = pinned_count_for_tabs(&ids);
++        let expanded = expand_group_for_tab(tab_id);
++        let normalized = normalize_window_groups(self.mux_window_id, pinned_count);
++        if expanded || normalized {
++            self.update_title_post_status();
++        }
++        // Rebuild tab-bar UI items after activate_tab/expand so grab_offset uses fresh coords.
++        self.sync_tab_bar_ui_items();
++        let current_idx = mux
++            .get_window(self.mux_window_id)
++            .and_then(|w| w.get_tab_idx_for_id(tab_id))
++            .unwrap_or(tab_idx);
++        let grab_offset = self
++            .tab_bar_visual_items()
++            .into_iter()
++            .find_map(|(item, x0, x1)| {
++                matches!(item, TabBarItem::Tab { tab_idx: idx, .. } if idx == current_idx)
++                    .then_some((event.coords.x - x0).clamp(0, (x1 - x0).max(0)))
++            })
++            .unwrap_or(0);
 +        self.tab_drag = Some(TabDragState::Tab {
 +            tab_id,
 +            start_x: event.coords.x,
++            grab_offset,
 +            moved: false,
 +            pinned_count,
 +        });
@@ -4324,41 +5658,111 @@ index 0000000..2947414
 +            None => Vec::new(),
 +        };
 +        let pinned_count = pinned_count_for_tabs(&ids);
++        if normalize_window_groups(self.mux_window_id, pinned_count) {
++            self.update_title_post_status();
++        }
++        self.sync_tab_bar_ui_items();
++        let grab_offset = self
++            .tab_bar_visual_items()
++            .into_iter()
++            .find_map(|(item, x0, x1)| {
++                matches!(item, TabBarItem::TabGroup { group_id: gid } if gid == group_id)
++                    .then_some((event.coords.x - x0).clamp(0, (x1 - x0).max(0)))
++            })
++            .unwrap_or(0);
 +        self.tab_drag = Some(TabDragState::Group {
 +            group_id,
 +            start_x: event.coords.x,
++            grab_offset,
 +            moved: false,
 +            pinned_count,
 +        });
++    }
++
++    /// Cancels an active or stale drag without toggling collapse on a group chip.
++    pub fn cancel_tab_drag(&mut self, context: &dyn WindowOps) -> bool {
++        if self.tab_drag.take().is_none() {
++            return false;
++        }
++        context.set_cursor(Some(CursorIcon::Default));
++        self.update_title();
++        self.sync_tab_bar_ui_items();
++        context.invalidate();
++        true
 +    }
 +
 +    pub fn handle_tab_drag_move(&mut self, event: &MouseEvent, context: &dyn WindowOps) -> bool {
 +        let Some(state) = self.tab_drag.clone() else {
 +            return false;
 +        };
++        // Guard against lost mouseUp (e.g. macOS modal menu / Mission Control): if Left
++        // is no longer pressed, cancel the stale drag instead of dragging on plain hover.
++        if !event.mouse_buttons.contains(WindowMouseButtons::LEFT) {
++            self.cancel_tab_drag(context);
++            return false;
++        }
 +        let mx = event.coords.x;
++        let cell_w = self.render_metrics.cell_size.width.max(1) as isize;
++        let threshold = drag_threshold_px(cell_w);
++        let hysteresis = drag_hysteresis_px(cell_w);
++        let max_steps = self.tab_count_for_drag().max(1);
++
 +        match state {
 +            TabDragState::Tab {
 +                tab_id,
 +                start_x,
++                mut grab_offset,
 +                moved,
 +                pinned_count,
 +            } => {
 +                if !moved {
-+                    if (mx - start_x).abs() < DRAG_THRESHOLD_PX {
++                    if (mx - start_x).abs() < threshold {
 +                        return true;
 +                    }
 +                    self.tab_drag = Some(TabDragState::Tab {
 +                        tab_id,
 +                        start_x,
++                        grab_offset,
 +                        moved: true,
 +                        pinned_count,
 +                    });
 +                }
 +                context.set_cursor(Some(CursorIcon::Grabbing));
-+                if self.step_single_tab_drag(tab_id, mx, pinned_count) {
++                let right_exit_margin = right_edge_exit_margin_px(cell_w);
++                let right_outside_px = right_edge_outside_px(cell_w);
++                let mut moved_any = false;
++                let mut last_dir: Option<isize> = None;
++                for _ in 0..max_steps {
++                    let Some((step_dir, reanchor)) = self.step_single_tab_drag(
++                        tab_id,
++                        mx,
++                        grab_offset,
++                        pinned_count,
++                        hysteresis,
++                        right_exit_margin,
++                        right_outside_px,
++                        last_dir,
++                    ) else {
++                        break;
++                    };
++                    moved_any = true;
++                    last_dir = Some(step_dir);
 +                    self.refresh_tab_bar_after_drag(context);
-+                } else {
++                    if reanchor {
++                        if let Some(new_offset) = self.compute_tab_reanchor_offset(tab_id, mx) {
++                            grab_offset = new_offset;
++                            self.tab_drag = Some(TabDragState::Tab {
++                                tab_id,
++                                start_x,
++                                grab_offset,
++                                moved: true,
++                                pinned_count,
++                            });
++                        }
++                        break;
++                    }
++                }
++                if !moved_any {
 +                    context.invalidate();
 +                }
 +                true
@@ -4366,24 +5770,41 @@ index 0000000..2947414
 +            TabDragState::Group {
 +                group_id,
 +                start_x,
++                grab_offset,
 +                moved,
 +                pinned_count,
 +            } => {
 +                if !moved {
-+                    if (mx - start_x).abs() < DRAG_THRESHOLD_PX {
++                    if (mx - start_x).abs() < threshold {
 +                        return true;
 +                    }
 +                    self.tab_drag = Some(TabDragState::Group {
 +                        group_id,
 +                        start_x,
++                        grab_offset,
 +                        moved: true,
 +                        pinned_count,
 +                    });
 +                }
 +                context.set_cursor(Some(CursorIcon::Grabbing));
-+                if self.step_group_drag(group_id, mx, pinned_count) {
++                let mut moved_any = false;
++                let mut last_dir: Option<isize> = None;
++                for _ in 0..max_steps {
++                    let Some(step_dir) = self.step_group_drag(
++                        group_id,
++                        mx,
++                        grab_offset,
++                        pinned_count,
++                        hysteresis,
++                        last_dir,
++                    ) else {
++                        break;
++                    };
++                    moved_any = true;
++                    last_dir = Some(step_dir);
 +                    self.refresh_tab_bar_after_drag(context);
-+                } else {
++                }
++                if !moved_any {
 +                    context.invalidate();
 +                }
 +                true
@@ -4405,10 +5826,12 @@ index 0000000..2947414
 +                // Click without drag on a group chip toggles collapse/expand
 +                toggle_collapse(self.mux_window_id, group_id);
 +                self.update_title();
++                self.sync_tab_bar_ui_items();
 +                context.invalidate();
 +            }
 +            _ => {
 +                self.update_title();
++                self.sync_tab_bar_ui_items();
 +                context.invalidate();
 +            }
 +        }
@@ -4430,265 +5853,89 @@ index 0000000..2947414
 +        items
 +    }
 +
-+    fn step_single_tab_drag(&mut self, tab_id: TabId, mx: isize, pinned: usize) -> bool {
++    #[allow(clippy::too_many_arguments)]
++    fn step_single_tab_drag(
++        &mut self,
++        tab_id: TabId,
++        mx: isize,
++        grab_offset: isize,
++        pinned: usize,
++        hysteresis: isize,
++        right_exit_margin: isize,
++        right_outside_px: isize,
++        last_dir: Option<isize>,
++    ) -> Option<(isize, bool)> {
 +        let mux = Mux::get();
 +        let tab_ids: Vec<TabId> = match mux.get_window(self.mux_window_id) {
 +            Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
-+            None => return false,
++            None => return None,
 +        };
-+        let total = tab_ids.len();
-+        if total == 0 {
-+            return false;
-+        }
-+        let Some(cur_idx) = tab_ids.iter().position(|&id| id == tab_id) else {
-+            return false;
-+        };
-+        let pinned = pinned.min(total);
-+        let is_pinned = cur_idx < pinned;
++        let cur_idx = tab_ids.iter().position(|&id| id == tab_id)?;
++        let tab_groups = snapshot_window_groups(&tab_ids);
++        let collapsed_groups = collapsed_groups_in_snapshot(&tab_groups);
 +        let visuals = self.tab_bar_visual_items();
 +
-+        let Some(cur_vis_pos) = visuals.iter().position(
-+            |(item, _, _)| matches!(item, TabBarItem::Tab { tab_idx, .. } if *tab_idx == cur_idx),
-+        ) else {
-+            return false;
-+        };
-+        let (_, cur_x0, cur_x1) = visuals[cur_vis_pos];
-+
-+        if is_pinned {
-+            // Constrain pinned tab drags strictly inside [0..pinned)
-+            if cur_vis_pos > 0 {
-+                if let (
-+                    TabBarItem::Tab {
-+                        tab_idx: left_idx, ..
-+                    },
-+                    lx0,
-+                    lx1,
-+                ) = visuals[cur_vis_pos - 1]
-+                {
-+                    if left_idx < pinned && mx < (lx0 + lx1) / 2 {
-+                        return move_single_tab_with_group(
-+                            self.mux_window_id,
-+                            tab_id,
-+                            left_idx,
-+                            None,
-+                        );
-+                    }
-+                }
-+            }
-+            if cur_vis_pos + 1 < visuals.len() {
-+                if let (
-+                    TabBarItem::Tab {
-+                        tab_idx: right_idx, ..
-+                    },
-+                    rx0,
-+                    rx1,
-+                ) = visuals[cur_vis_pos + 1]
-+                {
-+                    if right_idx < pinned && mx > (rx0 + rx1) / 2 {
-+                        return move_single_tab_with_group(
-+                            self.mux_window_id,
-+                            tab_id,
-+                            right_idx,
-+                            None,
-+                        );
-+                    }
-+                }
-+            }
-+            return false;
-+        }
-+
-+        // Unpinned tab drag with Chrome-style group enter/exit/reorder
-+        let cur_group = group_for_tab(tab_id).map(|g| g.id);
-+
-+        // Moving LEFT
-+        if mx < cur_x0 && cur_vis_pos > 0 {
-+            match visuals[cur_vis_pos - 1] {
-+                (TabBarItem::TabGroup { group_id: left_gid }, lx0, lx1) => {
-+                    if mx < (lx0 + lx1) / 2 {
-+                        if cur_group == Some(left_gid) {
-+                            // Dragged left past our own group chip -> exit group to the left
-+                            return move_single_tab_with_group(
-+                                self.mux_window_id,
-+                                tab_id,
-+                                cur_idx,
-+                                None,
-+                            );
-+                        } else if let Some((g_start, _)) = group_span_in_ids(&tab_ids, left_gid) {
-+                            // Dragged left over a collapsed group chip -> hop cleanly before it
-+                            let target = g_start.max(pinned);
-+                            return move_single_tab_with_group(
-+                                self.mux_window_id,
-+                                tab_id,
-+                                target,
-+                                None,
-+                            );
-+                        }
-+                    }
-+                }
-+                (
-+                    TabBarItem::Tab {
-+                        tab_idx: left_idx, ..
-+                    },
-+                    lx0,
-+                    lx1,
-+                ) => {
-+                    if left_idx >= pinned && left_idx < tab_ids.len() && mx < (lx0 + lx1) / 2 {
-+                        let left_group = group_for_tab(tab_ids[left_idx]).map(|g| g.id);
-+                        return move_single_tab_with_group(
-+                            self.mux_window_id,
-+                            tab_id,
-+                            left_idx,
-+                            left_group,
-+                        );
-+                    }
-+                }
-+                _ => {}
++        let action = plan_single_tab_drag_step(
++            &tab_groups,
++            &collapsed_groups,
++            &visuals,
++            cur_idx,
++            mx,
++            grab_offset,
++            pinned,
++            hysteresis,
++            right_exit_margin,
++            right_outside_px,
++        )?;
++        if let Some(prev_dir) = last_dir {
++            if prev_dir != action.dir {
++                return None;
 +            }
 +        }
-+
-+        // Moving RIGHT
-+        if mx > cur_x1 {
-+            if cur_vis_pos + 1 < visuals.len() {
-+                match visuals[cur_vis_pos + 1] {
-+                    (
-+                        TabBarItem::TabGroup {
-+                            group_id: right_gid,
-+                        },
-+                        rx0,
-+                        rx1,
-+                    ) => {
-+                        if mx > (rx0 + rx1) / 2 {
-+                            let is_collapsed =
-+                                get_group(right_gid).map(|g| g.collapsed).unwrap_or(false);
-+                            if is_collapsed {
-+                                // Hop cleanly past collapsed group
-+                                if let Some((_, g_end)) = group_span_in_ids(&tab_ids, right_gid) {
-+                                    return move_single_tab_with_group(
-+                                        self.mux_window_id,
-+                                        tab_id,
-+                                        g_end,
-+                                        None,
-+                                    );
-+                                }
-+                            } else if cur_group.is_some() {
-+                                // First exit current group into the gap before next group
-+                                return move_single_tab_with_group(
-+                                    self.mux_window_id,
-+                                    tab_id,
-+                                    cur_idx,
-+                                    None,
-+                                );
-+                            } else {
-+                                // Enter expanded group on the right at its first slot
-+                                return move_single_tab_with_group(
-+                                    self.mux_window_id,
-+                                    tab_id,
-+                                    cur_idx,
-+                                    Some(right_gid),
-+                                );
-+                            }
-+                        }
-+                    }
-+                    (
-+                        TabBarItem::Tab {
-+                            tab_idx: right_idx, ..
-+                        },
-+                        rx0,
-+                        rx1,
-+                    ) => {
-+                        if right_idx >= pinned && right_idx < tab_ids.len() && mx > (rx0 + rx1) / 2
-+                        {
-+                            let right_group = group_for_tab(tab_ids[right_idx]).map(|g| g.id);
-+                            return move_single_tab_with_group(
-+                                self.mux_window_id,
-+                                tab_id,
-+                                right_idx,
-+                                right_group,
-+                            );
-+                        }
-+                    }
-+                    _ => {}
-+                }
-+            } else if cur_group.is_some() && mx > cur_x1 + 14 {
-+                // Dragged past the right end of the last tab in the window -> exit group
-+                return move_single_tab_with_group(self.mux_window_id, tab_id, cur_idx, None);
-+            }
++        if move_single_tab_with_group_pinned(
++            self.mux_window_id,
++            tab_id,
++            action.target_idx,
++            action.new_group,
++            pinned,
++        ) {
++            Some((action.dir, action.reanchor_grab))
++        } else {
++            None
 +        }
-+
-+        false
 +    }
 +
-+    fn step_group_drag(&mut self, group_id: u64, mx: isize, pinned: usize) -> bool {
++    fn step_group_drag(
++        &mut self,
++        group_id: u64,
++        mx: isize,
++        grab_offset: isize,
++        pinned: usize,
++        hysteresis: isize,
++        last_dir: Option<isize>,
++    ) -> Option<isize> {
 +        let mux = Mux::get();
 +        let tab_ids: Vec<TabId> = match mux.get_window(self.mux_window_id) {
 +            Some(w) => w.iter_tabs().map(|t| t.tab_id()).collect(),
-+            None => return false,
++            None => return None,
 +        };
 +        let pinned = pinned.min(tab_ids.len());
++        let tab_groups = snapshot_window_groups(&tab_ids);
 +        let visuals = self.tab_bar_visual_items();
++        let units = build_visual_units(&tab_groups, &visuals, pinned);
++        let drag_x = mx - grab_offset;
 +
-+        // Build contiguous top-level visual units in the unpinned zone
-+        let mut units: Vec<VisualUnit> = Vec::new();
-+        for (item, x0, x1) in visuals {
-+            match item {
-+                TabBarItem::TabGroup { group_id: gid } => {
-+                    if let Some((s, e)) = group_span_in_ids(&tab_ids, gid) {
-+                        if s >= pinned {
-+                            units.push(VisualUnit {
-+                                is_group: true,
-+                                group_id: Some(gid),
-+                                tab_start: s,
-+                                tab_end: e,
-+                                px_start: x0,
-+                                px_end: x1,
-+                            });
-+                        }
-+                    }
-+                }
-+                TabBarItem::Tab { tab_idx, .. } => {
-+                    if tab_idx < pinned || tab_idx >= tab_ids.len() {
-+                        continue;
-+                    }
-+                    if let Some(g) = group_for_tab(tab_ids[tab_idx]) {
-+                        if let Some(last) = units.last_mut() {
-+                            if last.is_group && last.group_id == Some(g.id) {
-+                                last.px_end = last.px_end.max(x1);
-+                                continue;
-+                            }
-+                        }
-+                    } else {
-+                        units.push(VisualUnit {
-+                            is_group: false,
-+                            group_id: None,
-+                            tab_start: tab_idx,
-+                            tab_end: tab_idx,
-+                            px_start: x0,
-+                            px_end: x1,
-+                        });
-+                    }
-+                }
-+                _ => {}
++        let step = plan_group_drag_step(&units, group_id, drag_x, hysteresis)?;
++        if let Some(prev_dir) = last_dir {
++            if prev_dir != step.dir {
++                return None;
 +            }
 +        }
-+
-+        let Some(my_pos) = units.iter().position(|u| u.group_id == Some(group_id)) else {
-+            return false;
-+        };
-+        let my_unit = &units[my_pos];
-+
-+        if mx < my_unit.px_start && my_pos > 0 {
-+            let left = &units[my_pos - 1];
-+            if mx < left.midpoint() {
-+                return move_group_block(self.mux_window_id, group_id, left.tab_start);
-+            }
++        if move_group_block_with_pinned(self.mux_window_id, group_id, step.insert_before, pinned) {
++            Some(step.dir)
++        } else {
++            None
 +        }
-+        if mx > my_unit.px_end && my_pos + 1 < units.len() {
-+            let right = &units[my_pos + 1];
-+            if mx > right.midpoint() {
-+                return move_group_block(self.mux_window_id, group_id, right.tab_end + 1);
-+            }
-+        }
-+        false
 +    }
 +
 +    pub fn show_tab_group_menu_for_active(&mut self) {
@@ -5191,7 +6438,8 @@ index 0000000..2947414
 +        match ids {
 +            Some(ids) => {
 +                let pinned = pinned_count_for_tabs(&ids);
-+                match group_span_in_ids(&ids, g.id) {
++                let tab_groups = snapshot_window_groups(&ids);
++                match group_span_in_groups(&tab_groups, g.id, pinned) {
 +                    Some((s, e)) => (s > pinned, e + 1 < ids.len()),
 +                    None => (false, false),
 +                }
@@ -5872,6 +7120,683 @@ index 0000000..2947414
 +        drop(guard);
 +        let guard2 = MacosModalGuard::try_acquire().expect("acquire succeeds after drop");
 +        drop(guard2);
++    }
++
++    fn assert_strictly_contiguous(tab_groups: &[Option<u64>], pinned: usize) {
++        let pinned = pinned.min(tab_groups.len());
++        for (i, g) in tab_groups.iter().enumerate().take(pinned) {
++            assert_eq!(
++                *g, None,
++                "pinned tab at index {i} must never belong to a group"
++            );
++        }
++        let mut closed: HashSet<u64> = HashSet::new();
++        let mut prev: Option<u64> = None;
++        for (i, &g) in tab_groups.iter().enumerate().skip(pinned) {
++            if g != prev {
++                if let Some(pg) = prev {
++                    closed.insert(pg);
++                }
++                if let Some(ng) = g {
++                    assert!(
++                        !closed.contains(&ng),
++                        "group {ng} is non-contiguous at index {i}: {tab_groups:?}"
++                    );
++                }
++                prev = g;
++            }
++        }
++    }
++
++    #[test]
++    fn reorder_group_members_contiguous_pinned_and_heals_fragmentation() {
++        // [P0, P1, U2, G1(3), G1(4), U5]
++        let groups = vec![None, None, None, Some(1), Some(1), None];
++        // Move G1 left before U2 -> [0, 1, 3, 4, 2, 5]
++        assert_eq!(
++            reorder_group_members(&groups, 1, 2, 2),
++            Some(vec![0, 1, 3, 4, 2, 5])
++        );
++        // Clamp insert_before < pinned -> still stops at pinned boundary 2
++        assert_eq!(
++            reorder_group_members(&groups, 1, 0, 2),
++            Some(vec![0, 1, 3, 4, 2, 5])
++        );
++        // Move G1 right to end -> [0, 1, 2, 5, 3, 4]
++        assert_eq!(
++            reorder_group_members(&groups, 1, 6, 2),
++            Some(vec![0, 1, 2, 5, 3, 4])
++        );
++        // No-op when inserting inside or adjacent to own span
++        assert_eq!(reorder_group_members(&groups, 1, 3, 2), None);
++        assert_eq!(reorder_group_members(&groups, 1, 4, 2), None);
++        assert_eq!(reorder_group_members(&groups, 1, 5, 2), None);
++
++        // Fragmented input: [P0(erroneously G1!), G1(1), G2(2), G1(3), U(4)] with pinned = 1.
++        // Moving G1 must NOT touch P0 and must NOT swallow foreign G2(2)!
++        let fragmented = vec![Some(1), Some(1), Some(2), Some(1), None];
++        let moved_right = reorder_group_members(&fragmented, 1, 5, 1).expect("moves right");
++        assert_eq!(moved_right, vec![0, 2, 4, 1, 3]);
++        assert_eq!(moved_right[0], 0, "pinned tab stays at index 0");
++
++        let moved_left = reorder_group_members(&fragmented, 1, 0, 1).expect("heals at pinned");
++        assert_eq!(moved_left, vec![0, 1, 3, 2, 4]);
++
++        // Refuses to bisect another contiguous group G2: [G1(0), G2(1), G2(2)] insert_before=2 -> [1, 2, 0]
++        let two_groups = vec![Some(1), Some(2), Some(2)];
++        assert_eq!(
++            reorder_group_members(&two_groups, 1, 2, 0),
++            Some(vec![1, 2, 0])
++        );
++    }
++
++    #[test]
++    fn group_drag_right_wide_group_past_narrow_tab_no_deadzone_no_oscillation() {
++        // 3-tab expanded group G (680px wide: [100..780]) next to narrow tab T (200px: [780..980])
++        let before = vec![
++            VisualUnit {
++                is_group: true,
++                group_id: Some(1),
++                tab_start: 0,
++                tab_end: 2,
++                px_start: 100,
++                px_end: 780,
++            },
++            VisualUnit {
++                is_group: false,
++                group_id: None,
++                tab_start: 3,
++                tab_end: 3,
++                px_start: 780,
++                px_end: 980,
++            },
++        ];
++        let h = 6;
++        // slot_right = 980 - 780 = 200 -> threshold = 100 + 100 + 6 = 206 (NO 680px deadzone!)
++        assert_eq!(plan_group_drag_step(&before, 1, 206, h), None);
++        assert_eq!(
++            plan_group_drag_step(&before, 1, 207, h),
++            Some(GroupDragStep {
++                insert_before: 4,
++                dir: 1
++            })
++        );
++
++        // Immediately after swap: T is [100..300], G is [300..980].
++        // Checking at the EXACT SAME drag_x = 207 must NOT oscillate back left!
++        let after = vec![
++            VisualUnit {
++                is_group: false,
++                group_id: None,
++                tab_start: 0,
++                tab_end: 0,
++                px_start: 100,
++                px_end: 300,
++            },
++            VisualUnit {
++                is_group: true,
++                group_id: Some(1),
++                tab_start: 1,
++                tab_end: 3,
++                px_start: 300,
++                px_end: 980,
++            },
++        ];
++        assert_eq!(plan_group_drag_step(&after, 1, 207, h), None);
++        // Dragging back left crosses 300 - 100 - 6 = 194
++        assert_eq!(plan_group_drag_step(&after, 1, 194, h), None);
++        assert_eq!(
++            plan_group_drag_step(&after, 1, 193, h),
++            Some(GroupDragStep {
++                insert_before: 0,
++                dir: -1
++            })
++        );
++        // And after swapping back left, drag_x = 193 must NOT oscillate right!
++        assert_eq!(plan_group_drag_step(&before, 1, 193, h), None);
++    }
++
++    #[test]
++    fn group_drag_left_and_right_narrow_collapsed_past_wide_group_no_oscillation() {
++        // Narrow collapsed group C (80px: [100..180], tabs 0..=1) next to wide 3-tab group W (680px: [180..860], tabs 2..=4)
++        let before = vec![
++            VisualUnit {
++                is_group: true,
++                group_id: Some(10),
++                tab_start: 0,
++                tab_end: 1,
++                px_start: 100,
++                px_end: 180,
++            },
++            VisualUnit {
++                is_group: true,
++                group_id: Some(20),
++                tab_start: 2,
++                tab_end: 4,
++                px_start: 180,
++                px_end: 860,
++            },
++        ];
++        let h = 6;
++        // slot_right = 860 - 180 = 680 -> threshold = 100 + 340 + 6 = 446
++        assert_eq!(plan_group_drag_step(&before, 10, 446, h), None);
++        assert_eq!(
++            plan_group_drag_step(&before, 10, 447, h),
++            Some(GroupDragStep {
++                insert_before: 5,
++                dir: 1
++            })
++        );
++
++        let after = vec![
++            VisualUnit {
++                is_group: true,
++                group_id: Some(20),
++                tab_start: 0,
++                tab_end: 2,
++                px_start: 100,
++                px_end: 780,
++            },
++            VisualUnit {
++                is_group: true,
++                group_id: Some(10),
++                tab_start: 3,
++                tab_end: 4,
++                px_start: 780,
++                px_end: 860,
++            },
++        ];
++        // Same drag_x = 447 must NOT bounce left
++        assert_eq!(plan_group_drag_step(&after, 10, 447, h), None);
++        // Back left crosses 780 - 340 - 6 = 434
++        assert_eq!(plan_group_drag_step(&after, 10, 434, h), None);
++        assert_eq!(
++            plan_group_drag_step(&after, 10, 433, h),
++            Some(GroupDragStep {
++                insert_before: 0,
++                dir: -1
++            })
++        );
++        // And after swapping back left, drag_x = 433 must NOT bounce right
++        assert_eq!(plan_group_drag_step(&before, 10, 433, h), None);
++    }
++
++    #[test]
++    fn group_drag_with_margins_and_multi_step_fast_swipe() {
++        // Fancy-tab-bar style 12px margins between units, with 2 pinned tabs (indices 0..2).
++        // Unpinned order starts as: [G(280px, 2 tabs), T1(200px), T2(200px), T3(200px)].
++        let pinned = 2usize;
++        let gap = 12isize;
++        let h = 6isize;
++
++        let mut tab_groups = vec![None, None, Some(1), Some(1), None, None, None];
++        let widths_by_unit = |tg: &[Option<u64>]| -> Vec<VisualUnit> {
++            let mut x = 300isize;
++            let mut out = Vec::new();
++            let mut i = pinned;
++            while i < tg.len() {
++                if let Some(gid) = tg[i] {
++                    let s = i;
++                    while i + 1 < tg.len() && tg[i + 1] == Some(gid) {
++                        i += 1;
++                    }
++                    let w = 280isize;
++                    out.push(VisualUnit {
++                        is_group: true,
++                        group_id: Some(gid),
++                        tab_start: s,
++                        tab_end: i,
++                        px_start: x,
++                        px_end: x + w,
++                    });
++                    x += w + gap;
++                } else {
++                    let w = 200isize;
++                    out.push(VisualUnit {
++                        is_group: false,
++                        group_id: None,
++                        tab_start: i,
++                        tab_end: i,
++                        px_start: x,
++                        px_end: x + w,
++                    });
++                    x += w + gap;
++                }
++                i += 1;
++            }
++            out
++        };
++
++        // Fast swipe right across all 3 neighbors in one frame (drag_x = 1050)
++        let mut steps_right = 0;
++        for _ in 0..10 {
++            let units = widths_by_unit(&tab_groups);
++            let Some(step) = plan_group_drag_step(&units, 1, 1050, h) else {
++                break;
++            };
++            assert_eq!(step.dir, 1);
++            let order = reorder_group_members(&tab_groups, 1, step.insert_before, pinned)
++                .expect("valid reorder");
++            tab_groups = order.into_iter().map(|idx| tab_groups[idx]).collect();
++            assert_strictly_contiguous(&tab_groups, pinned);
++            steps_right += 1;
++        }
++        assert_eq!(steps_right, 3);
++        assert_eq!(
++            tab_groups,
++            vec![None, None, None, None, None, Some(1), Some(1)]
++        );
++
++        // Fast swipe back left all the way to the pinned boundary (drag_x = 50)
++        let mut steps_left = 0;
++        for _ in 0..10 {
++            let units = widths_by_unit(&tab_groups);
++            let Some(step) = plan_group_drag_step(&units, 1, 50, h) else {
++                break;
++            };
++            assert_eq!(step.dir, -1);
++            let order = reorder_group_members(&tab_groups, 1, step.insert_before, pinned)
++                .expect("valid reorder");
++            tab_groups = order.into_iter().map(|idx| tab_groups[idx]).collect();
++            assert_strictly_contiguous(&tab_groups, pinned);
++            steps_left += 1;
++        }
++        assert_eq!(steps_left, 3);
++        assert_eq!(
++            tab_groups,
++            vec![None, None, Some(1), Some(1), None, None, None]
++        );
++    }
++
++    #[test]
++    fn single_tab_drag_exiting_one_tab_group_before_adjacent_group_does_not_teleport() {
++        // Wide 1-tab group A chip (220px) + tab T0 (150px) + group B chip (80px) + tab T1 (200px)
++        let tab_groups = vec![Some(1), Some(2)];
++        let collapsed = HashSet::new();
++        let visuals = vec![
++            (TabBarItem::TabGroup { group_id: 1 }, 100, 320),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: true,
++                },
++                320,
++                470,
++            ),
++            (TabBarItem::TabGroup { group_id: 2 }, 470, 550),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: false,
++                },
++                550,
++                750,
++            ),
++        ];
++
++        // Grab T0 at mx=360 -> grab_offset=40. Move right to mx=410 -> drag_x=370 > 320 + 40 + 6 = 366.
++        let action =
++            plan_single_tab_drag_step(&tab_groups, &collapsed, &visuals, 0, 410, 40, 0, 6, 54, 18)
++                .expect("exits group A first");
++        assert_eq!(
++            action,
++            SingleTabDragAction {
++                target_idx: 0,
++                new_group: None,
++                reanchor_grab: true,
++                dir: 1,
++            }
++        );
++
++        // After T0 exits 1-tab group A, chip A vanishes and the bar shifts left by 220px!
++        let post_groups = vec![None, Some(2)];
++        let post_visuals = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: true,
++                },
++                100,
++                250,
++            ),
++            (TabBarItem::TabGroup { group_id: 2 }, 250, 330),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: false,
++                },
++                330,
++                530,
++            ),
++        ];
++        // Re-anchoring sets grab_offset = mx - new_x0 = 410 - 100 = 310 (unclamped!).
++        let reanchored_offset = 410 - 100;
++        // Next 1px move (mx=411) must NOT teleport T0 into group B!
++        assert_eq!(
++            plan_single_tab_drag_step(
++                &post_groups,
++                &collapsed,
++                &post_visuals,
++                0,
++                411,
++                reanchored_offset,
++                0,
++                6,
++                54,
++                18,
++            ),
++            None
++        );
++        // Deliberately continuing right past half of chip B (mx=457 -> drag_x=147 > 100+40+6=146) enters B!
++        let enter_b = plan_single_tab_drag_step(
++            &post_groups,
++            &collapsed,
++            &post_visuals,
++            0,
++            457,
++            reanchored_offset,
++            0,
++            6,
++            54,
++            18,
++        )
++        .expect("enters group B after deliberate continued drag");
++        assert_eq!(
++            enter_b,
++            SingleTabDragAction {
++                target_idx: 0,
++                new_group: Some(2),
++                reanchor_grab: false,
++                dir: 1,
++            }
++        );
++    }
++
++    #[test]
++    fn single_tab_drag_collapsed_neighbor_exits_current_group_first() {
++        // Group A (tab 0) immediately left of COLLAPSED Group B (tabs 1..=2)
++        let tab_groups = vec![Some(1), Some(2), Some(2)];
++        let mut collapsed = HashSet::new();
++        collapsed.insert(2u64);
++        let visuals = vec![
++            (TabBarItem::TabGroup { group_id: 1 }, 100, 180),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: true,
++                },
++                180,
++                380,
++            ),
++            (TabBarItem::TabGroup { group_id: 2 }, 380, 480),
++        ];
++
++        // Grab T0 at mx=220 (grab_offset=40). Move right to mx=280 (drag_x=240 > 180+50+6=236).
++        // Must exit Group A FIRST into the gap before collapsed Group B (not leap over B!).
++        let step1 =
++            plan_single_tab_drag_step(&tab_groups, &collapsed, &visuals, 0, 280, 40, 0, 6, 54, 18)
++                .expect("exits current group before hopping collapsed neighbor");
++        assert_eq!(
++            step1,
++            SingleTabDragAction {
++                target_idx: 0,
++                new_group: None,
++                reanchor_grab: true,
++                dir: 1,
++            }
++        );
++
++        // Once ungrouped before collapsed Group B, dragging right hops cleanly past B (target_idx=2)
++        let ungrouped = vec![None, Some(2), Some(2)];
++        let visuals_after_exit = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: true,
++                },
++                100,
++                300,
++            ),
++            (TabBarItem::TabGroup { group_id: 2 }, 300, 400),
++        ];
++        let step2 = plan_single_tab_drag_step(
++            &ungrouped,
++            &collapsed,
++            &visuals_after_exit,
++            0,
++            200,
++            40,
++            0,
++            6,
++            54,
++            18,
++        )
++        .expect("hops cleanly past collapsed group B");
++        assert_eq!(
++            step2,
++            SingleTabDragAction {
++                target_idx: 2,
++                new_group: None,
++                reanchor_grab: false,
++                dir: 1,
++            }
++        );
++    }
++
++    #[test]
++    fn single_tab_drag_right_edge_exit_respects_retina_dpi_margins() {
++        // 2x Retina (cell_w = 18): drag_threshold=9, hysteresis=6, right_exit_margin=54, right_outside=18.
++        let cell_w = 18isize;
++        let h = drag_hysteresis_px(cell_w);
++        let exit_margin = right_edge_exit_margin_px(cell_w);
++        let outside_px = right_edge_outside_px(cell_w);
++        assert_eq!(drag_threshold_px(cell_w), 9);
++        assert_eq!(h, 6);
++        assert_eq!(exit_margin, 54);
++        assert_eq!(outside_px, 18);
++
++        // Last tab in window belongs to 1-tab group "test" ([chip 500..580], [tab 580..780])
++        let tab_groups = vec![None, None, None, None, Some(1)];
++        let collapsed = HashSet::new();
++        let visuals = vec![
++            (TabBarItem::TabGroup { group_id: 1 }, 500, 580),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 4,
++                    active: true,
++                },
++                580,
++                780,
++            ),
++        ];
++
++        // Grabbing near right edge (mx=770, grab_offset=190) and overshooting by 14px (old bug: mx=794)
++        // must NOT accidentally delete the 1-tab group!
++        assert_eq!(
++            plan_single_tab_drag_step(
++                &tab_groups,
++                &collapsed,
++                &visuals,
++                4,
++                794,
++                190,
++                2,
++                h,
++                exit_margin,
++                outside_px,
++            ),
++            None
++        );
++
++        // Grabbing near left edge (mx=590, grab_offset=10) and moving 60px right (mx=650, STILL inside tab!)
++        // must NOT ungroup either!
++        assert_eq!(
++            plan_single_tab_drag_step(
++                &tab_groups,
++                &collapsed,
++                &visuals,
++                4,
++                650,
++                10,
++                2,
++                h,
++                exit_margin,
++                outside_px,
++            ),
++            None
++        );
++
++        // Deliberate rightward drag (mx=830, grab_offset=190 -> drag_x=640 > 580+54 AND mx=830 > 780+18)
++        // cleanly exits the group.
++        let exit = plan_single_tab_drag_step(
++            &tab_groups,
++            &collapsed,
++            &visuals,
++            4,
++            830,
++            190,
++            2,
++            h,
++            exit_margin,
++            outside_px,
++        )
++        .expect("deliberate right-edge drag exits group");
++        assert_eq!(
++            exit,
++            SingleTabDragAction {
++                target_idx: 4,
++                new_group: None,
++                reanchor_grab: true,
++                dir: 1,
++            }
++        );
++    }
++
++    #[test]
++    fn contiguity_repair_prevents_split_on_external_move_tab_and_pinning() {
++        // 1. Pinning a middle member of a 3-tab group [P0, P1, G1_a, G1_b, G1_c] via MoveTab(2)
++        // followed by post-move pinned=3 normalization strips G1_b's group and keeps G1 contiguous!
++        let groups = vec![None, None, Some(1), Some(1), Some(1)];
++        let plan = plan_external_tab_move(&groups, 3, 2, 2).expect("move plan");
++        let after_order = plan.order.unwrap();
++        let mut after_groups: Vec<Option<u64>> = after_order
++            .iter()
++            .map(|&orig| {
++                if orig == 3 {
++                    plan.moved_tab_group
++                } else {
++                    groups[orig]
++                }
++            })
++            .collect();
++        // Now wezterm-pin-tab's pinned prefix grows from 2 -> 3
++        let repair = plan_group_contiguity_repair(&after_groups, 3);
++        assert_eq!(repair.ungroup_indices, vec![2]);
++        for idx in repair.ungroup_indices {
++            after_groups[idx] = None;
++        }
++        assert_eq!(after_groups, vec![None, None, None, Some(1), Some(1)]);
++        assert_strictly_contiguous(&after_groups, 3);
++
++        // 2. External MoveTab of an ungrouped tab into the middle of a 2-tab group snaps past it
++        // rather than splitting the group!
++        let u_before_g = vec![None, Some(1), Some(1), None];
++        let move_right = plan_external_tab_move(&u_before_g, 0, 1, 0).expect("move right");
++        let order_r = move_right.order.unwrap();
++        let groups_r: Vec<Option<u64>> = order_r.iter().map(|&i| u_before_g[i]).collect();
++        assert_eq!(order_r, vec![1, 2, 0, 3]);
++        assert_strictly_contiguous(&groups_r, 0);
++
++        let move_left = plan_external_tab_move(&u_before_g, 3, 2, 0).expect("move left");
++        let order_l = move_left.order.unwrap();
++        let groups_l: Vec<Option<u64>> = order_l.iter().map(|&i| u_before_g[i]).collect();
++        assert_eq!(order_l, vec![0, 3, 1, 2]);
++        assert_strictly_contiguous(&groups_l, 0);
++
++        // 3. External MoveTab of a grouped tab moving outside its group past a foreign tab leaves group cleanly
++        let g_before_u = vec![Some(1), Some(1), None];
++        let leave = plan_external_tab_move(&g_before_u, 1, 2, 0).expect("leave group");
++        assert_eq!(leave.order, Some(vec![0, 2, 1]));
++        assert_eq!(leave.moved_tab_group, None);
++
++        // 4. Attempting to ungroup the middle tab of [G1, G1, G1] in place refuses to split G1
++        let three_g = vec![Some(1), Some(1), Some(1)];
++        let mut_plan = plan_single_tab_mutation(&three_g, 1, 1, None, 0).expect("ungroup middle");
++        let order_m = mut_plan.order.expect("must move out of middle");
++        let groups_m: Vec<Option<u64>> = order_m
++            .iter()
++            .map(|&orig| {
++                if orig == 1 {
++                    mut_plan.final_group
++                } else {
++                    three_g[orig]
++                }
++            })
++            .collect();
++        assert_eq!(groups_m, vec![Some(1), Some(1), None]);
++        assert_strictly_contiguous(&groups_m, 0);
++
++        // 5. Non-contiguous restored groups heal contiguously without dropping any tab
++        let corrupted = vec![Some(9), Some(1), None, Some(2), Some(1), Some(2)];
++        let repaired = plan_group_contiguity_repair(&corrupted, 1);
++        assert_eq!(repaired.ungroup_indices, vec![0]);
++        let r_order = repaired.reorder.expect("must compact fragmented groups");
++        let r_groups: Vec<Option<u64>> = r_order
++            .iter()
++            .map(|&orig| if orig == 0 { None } else { corrupted[orig] })
++            .collect();
++        assert_eq!(r_order, vec![0, 1, 4, 2, 3, 5]);
++        assert_eq!(
++            r_groups,
++            vec![None, Some(1), Some(1), None, Some(2), Some(2)]
++        );
++        assert_strictly_contiguous(&r_groups, 1);
++
++        // 6. build_visual_units defensively deduplicates duplicate TabGroup chips and ignores pinned tabs
++        let tg = vec![None, Some(1), Some(1), None];
++        let dup_visuals = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: false,
++                },
++                0,
++                100,
++            ),
++            (TabBarItem::TabGroup { group_id: 1 }, 100, 180),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: false,
++                },
++                180,
++                380,
++            ),
++            (TabBarItem::TabGroup { group_id: 1 }, 380, 460), // duplicate chip!
++            (
++                TabBarItem::Tab {
++                    tab_idx: 2,
++                    active: false,
++                },
++                460,
++                660,
++            ),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 3,
++                    active: true,
++                },
++                660,
++                860,
++            ),
++        ];
++        let units = build_visual_units(&tg, &dup_visuals, 1);
++        assert_eq!(units.len(), 2);
++        assert_eq!(units[0].group_id, Some(1));
++        assert_eq!((units[0].tab_start, units[0].tab_end), (1, 2));
++        assert_eq!((units[0].px_start, units[0].px_end), (100, 660));
++        assert_eq!(units[1].group_id, None);
++        assert_eq!((units[1].tab_start, units[1].tab_end), (3, 3));
 +    }
 +}
 diff --git a/window/src/os/macos/connection.rs b/window/src/os/macos/connection.rs
