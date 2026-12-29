@@ -3642,10 +3642,10 @@ index 0bf46f4..89b73b5 100644
  
 diff --git a/wezterm-gui/src/termwindow/tab_groups.rs b/wezterm-gui/src/termwindow/tab_groups.rs
 new file mode 100644
-index 0000000..43972a4
+index 0000000..4fed989
 --- /dev/null
 +++ b/wezterm-gui/src/termwindow/tab_groups.rs
-@@ -0,0 +1,4157 @@
+@@ -0,0 +1,4409 @@
 +#[cfg(not(target_os = "macos"))]
 +use crate::overlay::start_overlay;
 +use crate::tabbar::TabBarItem;
@@ -5388,13 +5388,16 @@ index 0000000..43972a4
 +                if drag_x < cur_x0 - slot_left / 2 - h {
 +                    if cur_group == Some(left_gid) {
 +                        // Dragged left past our own group chip -> exit group to the left.
++                        // If this was the sole tab in the group, its vanished chip shifts the
++                        // bar left; re-anchor grab_offset so a narrower right neighbor cannot
++                        // immediately pull the tab rightward on the next leftward pixel move.
 +                        let target = group_span_in_groups(tab_groups, left_gid, pinned)
 +                            .map(|(s, _)| s)
 +                            .unwrap_or(cur_idx);
 +                        return Some(SingleTabDragAction {
 +                            target_idx: target,
 +                            new_group: None,
-+                            reanchor_grab: false,
++                            reanchor_grab: cur_group_is_singleton,
 +                            dir: -1,
 +                        });
 +                    } else if let Some((g_start, _)) =
@@ -7801,6 +7804,255 @@ index 0000000..43972a4
 +        assert_eq!((units[0].px_start, units[0].px_end), (100, 660));
 +        assert_eq!(units[1].group_id, None);
 +        assert_eq!((units[1].tab_start, units[1].tab_end), (3, 3));
++    }
++
++    #[test]
++    fn single_tab_drag_left_exiting_one_tab_group_does_not_bounce_right() {
++        // 1-tab group A with wide chip ("Agents" 180px: [100..280]), T0 [280..420],
++        // immediately left of a narrower tab U1 (140px: [420..560]), plus U0 [0..100] on the left.
++        let tab_groups = vec![None, Some(1), None];
++        let collapsed = HashSet::new();
++        let visuals = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: false,
++                },
++                0,
++                100,
++            ),
++            (TabBarItem::TabGroup { group_id: 1 }, 100, 280),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: true,
++                },
++                280,
++                420,
++            ),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 2,
++                    active: false,
++                },
++                420,
++                560,
++            ),
++        ];
++
++        // Grab T0 at mx=320 (grab_offset=40). Move left to mx=223 -> drag_x=183 < 280-90-6=184.
++        let exit =
++            plan_single_tab_drag_step(&tab_groups, &collapsed, &visuals, 1, 223, 40, 0, 6, 54, 18)
++                .expect("exits 1-tab group left");
++        assert_eq!(
++            exit,
++            SingleTabDragAction {
++                target_idx: 1,
++                new_group: None,
++                reanchor_grab: true,
++                dir: -1,
++            }
++        );
++
++        // After chip A vanishes, T0 sits at [100..240] and U1 sits at [240..380].
++        // Re-anchor sets grab_offset = mx - new_x0 = 223 - 100 = 123.
++        let post_groups = vec![None, None, None];
++        let post_visuals_tab = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: false,
++                },
++                0,
++                100,
++            ),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: true,
++                },
++                100,
++                240,
++            ),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 2,
++                    active: false,
++                },
++                240,
++                380,
++            ),
++        ];
++        let reanchored = 223 - 100;
++        // Next 1px leftward move (mx=222) must NOT bounce right across U1!
++        assert_eq!(
++            plan_single_tab_drag_step(
++                &post_groups,
++                &collapsed,
++                &post_visuals_tab,
++                1,
++                222,
++                reanchored,
++                0,
++                6,
++                54,
++                18,
++            ),
++            None
++        );
++
++        // Same check when the right neighbor is a narrower group chip B (144px: [240..384]):
++        // next 1px leftward move must NOT suck T0 into group B!
++        let post_groups_chip = vec![None, None, Some(2)];
++        let post_visuals_chip = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: false,
++                },
++                0,
++                100,
++            ),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: true,
++                },
++                100,
++                240,
++            ),
++            (TabBarItem::TabGroup { group_id: 2 }, 240, 384),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 2,
++                    active: false,
++                },
++                384,
++                524,
++            ),
++        ];
++        assert_eq!(
++            plan_single_tab_drag_step(
++                &post_groups_chip,
++                &collapsed,
++                &post_visuals_chip,
++                1,
++                222,
++                reanchored,
++                0,
++                6,
++                54,
++                18,
++            ),
++            None
++        );
++
++        // Continuing left past half of U0 (slot_left=100, threshold=100-50-6=44 -> mx=166, drag_x=43)
++        // swaps cleanly left across U0!
++        let step_left = plan_single_tab_drag_step(
++            &post_groups,
++            &collapsed,
++            &post_visuals_tab,
++            1,
++            166,
++            reanchored,
++            0,
++            6,
++            54,
++            18,
++        )
++        .expect("continuing left swaps cleanly past U0");
++        assert_eq!(
++            step_left,
++            SingleTabDragAction {
++                target_idx: 0,
++                new_group: None,
++                reanchor_grab: false,
++                dir: -1,
++            }
++        );
++
++        // By contrast, a 2-tab group exiting left keeps its chip intact on the right, so
++        // `reanchor_grab` stays false and the post-exit position does not bounce right.
++        let two_tab_groups = vec![Some(1), Some(1)];
++        let two_tab_visuals = vec![
++            (TabBarItem::TabGroup { group_id: 1 }, 100, 280),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: true,
++                },
++                280,
++                420,
++            ),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: false,
++                },
++                420,
++                560,
++            ),
++        ];
++        let multi_exit = plan_single_tab_drag_step(
++            &two_tab_groups,
++            &collapsed,
++            &two_tab_visuals,
++            0,
++            223,
++            40,
++            0,
++            6,
++            54,
++            18,
++        )
++        .expect("2-tab group exits left");
++        assert_eq!(
++            multi_exit,
++            SingleTabDragAction {
++                target_idx: 0,
++                new_group: None,
++                reanchor_grab: false,
++                dir: -1,
++            }
++        );
++        // Post-exit layout for 2-tab group: [T0 100..240, chip A 240..420, T1 420..560].
++        // Right threshold is 100 + 90 + 6 = 196 > 182 -> zero bounce!
++        let multi_post_groups = vec![None, Some(1)];
++        let multi_post_visuals = vec![
++            (
++                TabBarItem::Tab {
++                    tab_idx: 0,
++                    active: true,
++                },
++                100,
++                240,
++            ),
++            (TabBarItem::TabGroup { group_id: 1 }, 240, 420),
++            (
++                TabBarItem::Tab {
++                    tab_idx: 1,
++                    active: false,
++                },
++                420,
++                560,
++            ),
++        ];
++        assert_eq!(
++            plan_single_tab_drag_step(
++                &multi_post_groups,
++                &collapsed,
++                &multi_post_visuals,
++                0,
++                222,
++                40,
++                0,
++                6,
++                54,
++                18,
++            ),
++            None
++        );
 +    }
 +}
 diff --git a/window/src/os/macos/connection.rs b/window/src/os/macos/connection.rs
