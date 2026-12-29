@@ -163,12 +163,7 @@ jobs:
         working-directory: wezterm
         run: |
           set -euo pipefail
-          CARGO_ARGS=(--release --locked)
-          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ] && cargo metadata --locked --offline --format-version 1 >/dev/null 2>&1; then
-            CARGO_ARGS+=(--offline)
-          fi
-          echo "Cargo build args: ${CARGO_ARGS[*]}"
-          cargo build "${CARGO_ARGS[@]}" -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
+          cargo build --release --locked -p wezterm -p wezterm-gui -p wezterm-mux-server -p strip-ansi-escapes
 
       - name: Run unit tests for patched modules
         if: steps.calc.outputs.should_build == 'true'
@@ -176,7 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_ARGS=(--release --locked)
-          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ] && cargo metadata --locked --offline --format-version 1 >/dev/null 2>&1; then
+          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ]; then
             CARGO_ARGS+=(--offline)
           fi
           echo "Cargo test args: ${CARGO_ARGS[*]}"
