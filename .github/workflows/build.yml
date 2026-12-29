@@ -172,9 +172,6 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_ARGS=(--release --locked)
-          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ]; then
-            CARGO_ARGS+=(--offline)
-          fi
 
           # Explicitly clean cached release/test artifacts for every workspace crate
           # touched by pane-glow.patch (and assets/) so Cargo NEVER ships a stale
@@ -228,9 +225,6 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_ARGS=(--release --locked)
-          if [ "${{ steps.rust-cache.outputs.cache-hit }}" = "true" ]; then
-            CARGO_ARGS+=(--offline)
-          fi
           echo "Cargo test args: ${CARGO_ARGS[*]}"
 
           # Compile mux, window, and wezterm-gui test harnesses together in one invocation so
